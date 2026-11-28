@@ -1028,7 +1028,7 @@ class MaisakaReasoningEngine:
                             if direct_retry_count and is_active_direct_reply_target(self._runtime, anchor_message):
                                 injected_user_messages.append(
                                     f"[未完成的直接@请求] msg_id={anchor_message.message_id} 尚未产生可见回复。"
-                                    "如需回答请调用 reply；不得仅声称已回复或调用 finish。"
+                                    "必须生成与当前消息相关的可见回复，请调用 reply；允许先调用必要工具，但不得仅声称已回复或调用 finish。"
                                 )
                             if not resolve_enable_visual_planner():
                                 log_pending_image_recognition_before_text_planner(
@@ -1126,6 +1126,7 @@ class MaisakaReasoningEngine:
                                                 and not _IMAGE_REQUEST_PATTERN.search(getattr(anchor_message, "processed_plain_text", "") or "")
                                                 and not self._runtime._has_pending_messages()):
                                             direct_retry_count += 1
+                                            timing_gate_required = False
                                             cycle_end_reason = "direct_reply_retry"
                                             cycle_end_detail = "直接@请求未产生可见回复，限重试一次。"
                                             continue

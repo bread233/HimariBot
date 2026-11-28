@@ -1433,7 +1433,7 @@ async def generate_text(
             anchor_present = bool(anchor_message_id)
             if tool_calls:
                 logger.info(
-                    f"maibot_codex_llm planner decision=reply "
+                    f"maibot_codex_llm planner decision={getattr(tool_calls[0], 'func_name', 'unknown')} "
                     f"request_type={request_type} text_chars={len(text)} anchor_present={anchor_present}"
                 )
             else:
