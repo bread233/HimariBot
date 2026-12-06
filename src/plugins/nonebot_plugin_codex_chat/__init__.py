@@ -81,6 +81,7 @@ async def _stop_codex_chat_webui() -> None:
 _superusers = {str(x) for x in (getattr(driver.config, "superusers", set()) or set())}
 _poke_cooldowns: dict[tuple[int, int], float] = {}  # 每个群内的每位用户独立冷却 30 秒
 _affinity_tasks: set[asyncio.Task] = set()
+_poke_recent_replies: dict[tuple[int, int], list[str]] = {}
 
 
 def _ensure_maibot_prompts_loaded() -> None:
@@ -605,6 +606,12 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
     if plugin_config.allowed_groups_list and int(event.group_id) not in plugin_config.allowed_groups_list:
         return
     group_id, user_id = int(event.group_id), int(event.user_id)
+    from .poke_service import poke_member, recently_poked
+    import random
+    import json
+    if str(user_id) == str(bot.self_id) or recently_poked(group_id, user_id):
+        return
+    allow_poke = random.random() < plugin_config.codex_chat_poke_probability
     cooldown_key = (group_id, user_id)
     now = time.monotonic()
     if now < _poke_cooldowns.get(cooldown_key, 0):
@@ -621,11 +628,11 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
         nickname = str(member.get("card") or member.get("nickname") or "").strip()
         if not nickname:
             logger.info(f"codex_chat_poke_skip reason=no_nickname group_id={group_id} user_id={user_id}")
-            _poke_cooldowns.pop(cooldown_key, None)
+            # 保留入站冷却，避免连续触发 LLM。
             return
     except Exception as exc:
         logger.warning(f"codex_chat_poke_skip reason=member_lookup_failed error={type(exc).__name__}: {exc}")
-        _poke_cooldowns.pop(cooldown_key, None)
+        # 保留入站冷却，避免连续触发 LLM。
         return
 
     identity = f"你的名字是{global_config.bot.nickname}。\n{global_config.personality.personality}"
@@ -634,28 +641,50 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
         identity += f"\n你也被称为{','.join(aliases)}。"
     system_prompt = (
         f"{identity}\n你的回复风格：{global_config.personality.reply_style}\n"
-        "你正在QQ群聊天。用自然中文简短回复，只输出最终回复正文，不要解释、思考过程、用户名、@、内部控制标记或无关外语后缀。"
+        "你正在QQ群聊天。只输出JSON对象，reply为自然聊天正文字符串（可为空），poke为布尔值。自主选择文字、戳回、两者或沉默。只有允许戳回时才能选择poke=true。"
     )
-    prompt = (f"群友「{nickname}」刚刚戳了你一下。请根据你的角色性格、当前心情和对这类互动的态度，"
-              "即兴自然回应，最多20个字符；不要套用固定台词，也不要总用同一种语气。")
+    from src.common.database.affinity_store import get_or_create_affinity
+    from .affinity_query_helper import affinity_level
+    recent = _poke_recent_replies.setdefault(cooldown_key, [])
+    affinity = get_or_create_affinity(str(user_id))
+    relationship = affinity_level(affinity.affinity_score) if affinity else "未知"
+    prompt = (
+        f"群友「{nickname}」刚刚戳了你一下。当前心情：{get_mood_label()}。"
+        f"关系：{relationship}。近期互动回复（仅供参考）：{recent}。允许戳回：{allow_poke}。"
+        "结合关系与心情即兴回应，长度自然，不必每次都惊讶或反问。"
+        "避免重复近期回复的措辞和句式，不要为了变化而偏离角色。"
+    )
     try:
         result = await generate_text(prompt, system_prompt=system_prompt, request_type="poke_reply")
-        if not result.ok or not (reply := result.text.strip()):
+        if not result.ok:
+            return
+        decision = json.loads(result.text)
+        if not isinstance(decision, dict) or not isinstance(decision.get("reply"), str) or type(decision.get("poke")) is not bool:
+            return
+        if allow_poke and decision["poke"]:
+            try:
+                sent_poke = await poke_member(bot, group_id, user_id)
+                logger.info(f"codex_chat_poke_back group_id={group_id} user_id={user_id} sent={sent_poke}")
+            except Exception as exc:
+                logger.warning(f"codex_chat_poke_back_failed error={type(exc).__name__}: {exc}")
+        if not (reply := decision["reply"].strip()):
             logger.info(f"codex_chat_poke_skip reason=empty_generation group_id={group_id} user_id={user_id}")
-            _poke_cooldowns.pop(cooldown_key, None)
+            # 保留入站冷却，避免连续触发 LLM。
             return
         if invalid_output_reason(reply):
             logger.warning(f"codex_chat_poke_skip reason=invalid_model_output group_id={group_id} user_id={user_id}")
             return
-        reply = reply.strip(' \n\r\t\"“”')[:20].strip()
+        reply = reply.strip(' \n\r\t\"“”').strip()
         if not reply:
-            _poke_cooldowns.pop(cooldown_key, None)
+            # 保留入站冷却，避免连续触发 LLM。
             return
         await bot.send_group_msg(group_id=group_id, message=MessageSegment.at(user_id) + MessageSegment.text(f" {reply}"))
+        recent.append(reply)
+        del recent[:-5]
         logger.info(f"codex_chat_poke_sent group_id={group_id} user_id={user_id} chars={len(reply)}")
     except Exception as exc:
         logger.warning(f"codex_chat_poke_skip reason=generate_or_send_failed error={type(exc).__name__}: {exc}")
-        _poke_cooldowns.pop(cooldown_key, None)
+        # 保留入站冷却，避免连续触发 LLM。
 
 
 @_codex_chat.handle()

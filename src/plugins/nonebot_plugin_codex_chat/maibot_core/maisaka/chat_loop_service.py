@@ -761,6 +761,7 @@ class MaisakaChatLoopService:
         "reply",
         "finish",
         "generate_image",
+        "poke",
         "view_complex_message",
         "query_jargon",
         "query_memory",
