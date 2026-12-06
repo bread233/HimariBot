@@ -28,6 +28,7 @@ def _ensure_runtime_config_files() -> None:
 
 class ConfigModel(BaseModel):
     codex_chat_enable: bool = Field(default=True)
+    codex_chat_poke_probability: float = Field(default=0.35, ge=0, le=1)
     codex_chat_command_priority: int = Field(default=9)
     codex_chat_timeout: int = Field(default=120)
     codex_chat_workdir: str = Field(default="/opt/codex")

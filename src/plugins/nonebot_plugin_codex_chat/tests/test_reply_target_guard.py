@@ -27,7 +27,7 @@ class ReplyTargetGuardTest(unittest.TestCase):
         self.assertEqual(result.reason, "expired:received_at_fallback")
 
     def test_direct_target_survives_newer_message(self):
-        target = message("question", 900, text="怎么做？")
+        target = message("question", 900, text="怎么做？", is_at=True)
         self.assertTrue(self.evaluate(target, [target, message("new", 950)]).allowed)
 
     def test_ordinary_target_is_superseded(self):

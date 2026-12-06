@@ -114,6 +114,7 @@ _ALLOWED_PLANNER_ACTION_TOOLS: frozenset[str] = frozenset(
         "reply",
         "finish",
         "generate_image",
+        "poke",
         "view_complex_message",
         "query_jargon",
         "query_memory",
