@@ -17,8 +17,8 @@ import uuid
 
 from ..chat.heart_flow.heartFC_utils import CycleDetail
 from ..chat.message_receive.message import SessionMessage
-from ..common.data_models.message_component_data_model import EmojiComponent, ImageComponent, MessageSequence, TextComponent
-from ..codex_llm_adapter import _build_timing_gate_tool_call, _parse_planner_fallback_text_tool_calls, _parse_timing_gate_fallback_text_action, generate_text
+from ..common.data_models.message_component_data_model import AtComponent, EmojiComponent, ImageComponent, MessageSequence, TextComponent
+from ..codex_llm_adapter import _extract_planner_tool_calls_json, _build_timing_gate_tool_call, _parse_planner_fallback_text_tool_calls, _parse_timing_gate_fallback_text_action, generate_text
 from ..common.logger import get_logger
 from ..common.prompt_i18n import load_prompt
 from ..config.config import global_config
@@ -108,6 +108,15 @@ TOOL_RESULT_MEDIA_TYPES = {"image", "audio", "resource_link", "resource", "binar
 _IMAGE_REQUEST_PATTERN = re.compile(r"(?:画(?:一[个张幅只条]|个|张|幅|只|条|一下)|(?:帮我|给我|请你)画|绘制|生图|生成.{0,8}(?:图|图片|插画)|重画|改图)")
 _IMAGE_NEW_REQUEST_PATTERN = re.compile(r"(?:^|[，,。！？!?\s])(?:帮我|请|给我)?(?:画一[个张幅只条]|画张|绘制(?:一|个|张)|生成(?:一|张).{0,12}(?:图|图片)|生图[:：])")
 _IMAGE_CANCEL_PATTERN = re.compile(r"(?:不(?:用|要|想)画|别画|取消(?:绘图|画图|生图)|算了.{0,5}(?:不画|别画))")
+
+
+def _requires_direct_reply(runtime: Any, message: SessionMessage) -> bool:
+    if not is_active_direct_reply_target(runtime, message):
+        return False
+    components = getattr(getattr(message, "raw_message", None), "components", ()) or ()
+    return not (components and any(isinstance(part, AtComponent) for part in components)
+                and all(isinstance(part, AtComponent) or (isinstance(part, TextComponent) and not part.text.strip())
+                        for part in components))
 
 
 def _only_existing_image_jobs(session_id: str, messages: list[SessionMessage], lookup: Any) -> bool:
@@ -428,6 +437,8 @@ class MaisakaReasoningEngine:
                 "用户回复有效时使用本轮 msg_id 继续；不能使用其他 Thread 的澄清记录。"
             )
         pending = pending_clarification_for_message(self._runtime, anchor_message)
+        if routed_thread and routed_thread.get("job_id"):
+            injected_messages.append("[绘图任务已提交] 当前 Thread 已有后台任务，不得再次调用 generate_image；正常处理新聊天。")
         if routed_thread or image_reply_target_ids(anchor_message):
             pending = None  # Avoid mixing another thread's legacy user slot.
         task = load_image_task(self._runtime.session_id, clarification_user_id(anchor_message))
@@ -875,6 +886,7 @@ class MaisakaReasoningEngine:
                     None,
                 )
                 direct_retry_count = 0
+                parse_retry_count = 0
                 if direct_anchor and is_active_direct_reply_target(self._runtime, direct_anchor):
                     anchor_message = direct_anchor
                 self._sync_image_tasks(cached_messages)
@@ -1025,7 +1037,7 @@ class MaisakaReasoningEngine:
                                 source_messages=cached_messages or [anchor_message],
                                 deferred_tools_reminder=deferred_tools_reminder,
                             )
-                            if direct_retry_count and is_active_direct_reply_target(self._runtime, anchor_message):
+                            if direct_retry_count and _requires_direct_reply(self._runtime, anchor_message):
                                 injected_user_messages.append(
                                     f"[未完成的直接@请求] msg_id={anchor_message.message_id} 尚未产生可见回复。"
                                     "必须生成与当前消息相关的可见回复，请调用 reply；允许先调用必要工具，但不得仅声称已回复或调用 finish。"
@@ -1053,7 +1065,8 @@ class MaisakaReasoningEngine:
                             #     f"耗时={cycle_detail.time_records['planner']:.3f} 秒"
                             # )
                             reasoning_content = response.content or ""
-                            if self._should_replace_reasoning(reasoning_content):
+                            explicit_empty = not response.tool_calls and _extract_planner_tool_calls_json(reasoning_content) == []
+                            if not explicit_empty and self._should_replace_reasoning(reasoning_content):
                                 response.content = "我应该根据我上面思考的内容进行反思，重新思考我下一步的行动，我需要分析当前场景，对话，然后直接输出我的想法："
                                 response.raw_message.content = "我应该根据我上面思考的内容进行反思，重新思考我下一步的行动，我需要分析当前场景，对话，然后直接输出我的想法："
                                 logger.info(f"{self._runtime.log_prefix} 当前思考与上一轮过于相似，已替换为重新思考提示")
@@ -1062,6 +1075,19 @@ class MaisakaReasoningEngine:
                             self._runtime._chat_history.append(response.raw_message)
                             tool_monitor_results = []
 
+                            if explicit_empty:
+                                if (direct_retry_count < 1 and round_index + 1 < self._runtime._max_internal_rounds
+                                        and not self._runtime._has_pending_messages()
+                                        and not _IMAGE_REQUEST_PATTERN.search(getattr(anchor_message, "processed_plain_text", "") or "")
+                                        and _requires_direct_reply(self._runtime, anchor_message)
+                                        and not image_request_claimed(self._runtime.session_id, str(anchor_message.message_id))):
+                                    direct_retry_count += 1
+                                    timing_gate_required = False
+                                    cycle_end_reason = "direct_reply_retry"
+                                    continue
+                                cycle_end_reason = "finish"
+                                cycle_end_detail = "Planner 合法空调用，结束本轮。"
+                                break
                             if not response.tool_calls and response.content:
                                 available_planner_names = {
                                     str(td.get("name") or "").strip()
@@ -1121,7 +1147,7 @@ class MaisakaReasoningEngine:
                                     if pause_tool_name == "finish":
                                         if (direct_retry_count < 1
                                                 and round_index + 1 < self._runtime._max_internal_rounds
-                                                and is_active_direct_reply_target(self._runtime, anchor_message)
+                                                and _requires_direct_reply(self._runtime, anchor_message)
                                                 and not image_request_claimed(self._runtime.session_id, str(anchor_message.message_id))
                                                 and not _IMAGE_REQUEST_PATTERN.search(getattr(anchor_message, "processed_plain_text", "") or "")
                                                 and not self._runtime._has_pending_messages()):
@@ -1143,6 +1169,13 @@ class MaisakaReasoningEngine:
                                 cycle_end_detail = "Planner 工具执行完成，继续下一轮内部思考。"
                                 continue
 
+                            if response.content and not response.tool_calls:
+                                if parse_retry_count >= 1:
+                                    cycle_end_reason = "empty_planner_response"
+                                    cycle_end_detail = "Planner 解析失败，已达到重试上限。"
+                                    break
+                                parse_retry_count += 1
+                                timing_gate_required = False
                             if not response.content:
                                 cycle_end_reason = "empty_planner_response"
                                 cycle_end_detail = "Planner 没有返回文本或工具调用，本轮思考结束。"
@@ -2577,7 +2610,7 @@ class MaisakaReasoningEngine:
     async def _notify_unanswered_direct_reply(self, target: SessionMessage) -> None:
         """直接@请求在 Planner 结束后仍无可见结果时，最多发送一次失败提示。"""
         msg_id = str(getattr(target, "message_id", "") or "")
-        if (not is_active_direct_reply_target(self._runtime, target)
+        if (not _requires_direct_reply(self._runtime, target)
                 or self._runtime._has_pending_messages()
                 or self._runtime.chat_stream.platform != "onebot.v11"
                 or image_request_claimed(self._runtime.session_id, msg_id)
