@@ -149,7 +149,9 @@ async def handle_tool(
     if not validate_image_request_authorization(tool_ctx.runtime, target, thread=image_thread):
         return validation_failure("绘图请求未明确发给当前机器人，拒绝提交任务。")
     if image_thread and (image_thread["status"] in IMAGE_THREAD_TERMINAL or image_thread["job_id"]):
-        return validation_failure("绘图 Thread 已结束或已提交，不能重复生成。")
+        result = validation_failure("绘图 Thread 已结束或已提交，不能重复生成。")
+        result.metadata["pause_execution"] = True
+        return result
     if image_thread and image_thread["owner"] != clarification_user_id(target):
         return validation_failure("绘图 Thread 所属用户不匹配。")
     active_ids = getattr(tool_ctx.runtime, "_active_reply_request_ids", set())
