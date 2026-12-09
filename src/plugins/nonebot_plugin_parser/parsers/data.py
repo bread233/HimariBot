@@ -13,9 +13,11 @@ from .utils import fmt_duration
 
 @dataclass(repr=False, slots=True)
 class MediaContent:
-    path_task: PathTask
+    path_task: PathTask | None
 
     async def get_path(self) -> Path:
+        if self.path_task is None:
+            raise ValueError("媒体仅包含元数据，无下载任务")
         return await self.path_task.get()
 
     def __repr__(self) -> str:
@@ -203,7 +205,7 @@ class ParseResult:
                 yield author.avatar.get()
 
         for cont in self.contents:
-            if not img_only or isinstance(cont, ImageContent):
+            if cont.path_task is not None and (not img_only or isinstance(cont, ImageContent)):
                 yield cont.path_task.get()
 
             if isinstance(cont, VideoContent) and cont.cover:

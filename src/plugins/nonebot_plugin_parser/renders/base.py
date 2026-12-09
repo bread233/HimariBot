@@ -51,6 +51,8 @@ class BaseRenderer(ABC):
             if isinstance(cont, VideoContent) and not cont.is_gif and not pconfig.send_video:
                 continue
 
+            if cont.path_task is None:
+                continue
             path = await cont.path_task.safe_get(on_error)
             if path is None:
                 continue

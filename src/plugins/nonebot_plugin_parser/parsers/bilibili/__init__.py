@@ -26,7 +26,8 @@ from ..base import (
     handle,
     pconfig,
 )
-from ..data import Platform, ImageContent, MediaContent
+from ..data import Platform, ImageContent, MediaContent, VideoContent
+from ..task import PathTask
 from ..cookie import ck2dict
 from .dynamic import DynamicInfo
 
@@ -54,7 +55,7 @@ class BilibiliParser(BaseParser):
         return await self.parse_with_redirect(url)
 
     @handle("BV", r"^(?P<bvid>BV[0-9a-zA-Z]{10})(?:\s)?(?P<page_num>\d{1,3})?$")
-    @handle("/BV", r"bilibili\.com(?:/video)?/(?P<bvid>BV[0-9A-Za-z]{10})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
+    @handle("/BV", r"bilibili\.com(?:/[a-z]{2,3}(?:-[A-Za-z]{2,8})?)?(?:/video)?/(?P<bvid>BV[0-9A-Za-z]{10})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
     async def _parse_bv(self, searched: Match[str]):
         """解析视频信息"""
         bvid = str(searched.group("bvid"))
@@ -63,7 +64,7 @@ class BilibiliParser(BaseParser):
         return await self.parse_video(bvid=bvid, page_num=page_num)
 
     @handle("av", r"^av(?P<avid>\d{6,})(?:\s)?(?P<page_num>\d{1,3})?$")
-    @handle("/av", r"bilibili\.com(?:/video)?/av(?P<avid>\d{6,})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
+    @handle("/av", r"bilibili\.com(?:/[a-z]{2,3}(?:-[A-Za-z]{2,8})?)?(?:/video)?/av(?P<avid>\d{6,})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
     async def _parse_av(self, searched: Match[str]):
         """解析视频信息"""
         avid = int(searched.group("avid"))
@@ -131,34 +132,11 @@ class BilibiliParser(BaseParser):
         url = f"https://bilibili.com/{video_info.bvid}"
         url += f"?p={page_info.index + 1}" if page_info.index > 0 else ""
 
-        # 视频下载 task
-        async def download_video():
-            output_path = pconfig.cache_dir / f"{video_info.bvid}-{page_num}.mp4"
-            if output_path.exists():
-                return output_path
-            v_url, a_url = await self.extract_download_urls(video=video, page_index=page_info.index)
-            if page_info.duration > pconfig.duration_maximum:
-                logger.warning(f"视频时长 {page_info.duration} 秒, 超过 {pconfig.duration_maximum} 秒, 取消下载")
-                raise IgnoreException
-            if a_url is not None:
-                path = await self.downloader.download_av_and_merge(
-                    v_url,
-                    a_url,
-                    output_path=output_path,
-                    ext_headers=self.headers,
-                )
-            else:
-                path = await self.downloader._download_file(
-                    v_url,
-                    file_name=output_path.name,
-                    ext_headers=self.headers,
-                )
-            return path
-
-        video_content = self.create_video(
-            asyncio.create_task(download_video()),
-            page_info.cover,
-            page_info.duration,
+        # 仅保留视频元数据和封面，不请求音视频流。
+        video_content = VideoContent(
+            path_task=None,
+            cover=PathTask(self.downloader.download_img(page_info.cover, ext_headers=self.headers)) if page_info.cover else None,
+            duration=page_info.duration,
         )
 
         return self.result(
