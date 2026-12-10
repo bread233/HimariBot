@@ -1109,6 +1109,7 @@ class MaisakaReasoningEngine:
                                         f"args_keys={list(parsed_calls[0].args.keys()) if parsed_calls[0].args else []}"
                                     )
                                     response.tool_calls = parsed_calls
+                                    response.raw_message.tool_calls = parsed_calls
                                 else:
                                     logger.info(
                                         f"{self._runtime.log_prefix} Planner 输出解析失败，"
