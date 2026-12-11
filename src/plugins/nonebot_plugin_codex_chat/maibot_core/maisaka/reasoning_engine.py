@@ -119,6 +119,22 @@ def _requires_direct_reply(runtime: Any, message: SessionMessage) -> bool:
                         for part in components))
 
 
+def _should_continue_direct_tools(runtime: Any, anchor_message: SessionMessage, results: list[dict[str, Any]]) -> bool:
+    """Continue only the current unanswered direct request after a successful read tool."""
+    return (
+        _requires_direct_reply(runtime, anchor_message)
+        and not runtime._has_pending_messages()
+        and not image_request_claimed(runtime.session_id, str(anchor_message.message_id))
+        and any(
+            result.get("success") is True
+            and result.get("tool_name") in {
+                "ocr_image", "web_search", "query_memory", "query_jargon", "view_complex_message",
+            }
+            for result in results
+        )
+    )
+
+
 def _only_existing_image_jobs(session_id: str, messages: list[SessionMessage], lookup: Any) -> bool:
     """仅当前消息批次全部已有生图任务时跳过 Planner。"""
     return bool(messages) and all(
@@ -900,12 +916,16 @@ class MaisakaReasoningEngine:
                         self._runtime._consume_force_next_timing_continue_reason()
                     round_index = 0
                     last_cycle_end_reason = ""
+                    continuation_anchor_id = None
                     while round_index < self._runtime._max_internal_rounds:
                         if round_index > 0 and self._runtime._has_pending_messages():
                             await self._runtime._wait_for_message_quiet_period()
                             self._runtime._message_turn_scheduled = False
                             pending_round_messages = self._runtime._collect_pending_messages()
                             if pending_round_messages:
+                                if continuation_anchor_id is not None:
+                                    timing_gate_required = self._is_independent_timing_gate_enabled()
+                                    continuation_anchor_id = None
                                 await self._ingest_messages(pending_round_messages)
                                 self._pending_image_failure_ids.clear()  # 新请求取代旧轮次的待反馈失败
                                 self._runtime._image_validation_failures = set()
@@ -973,6 +993,15 @@ class MaisakaReasoningEngine:
                                     f"{self._runtime.log_prefix} 本轮思考前已刷新 {refreshed_message_count} 条视觉占位历史消息"
                                 )
 
+                            if continuation_anchor_id is not None:
+                                timing_gate_required = self._is_independent_timing_gate_enabled()
+                                if (continuation_anchor_id == str(anchor_message.message_id)
+                                        and _requires_direct_reply(self._runtime, anchor_message)
+                                        and not self._runtime._has_pending_messages()
+                                        and not image_request_claimed(self._runtime.session_id, continuation_anchor_id)):
+                                    timing_gate_required = False
+                                    logger.info(f"{self._runtime.log_prefix} direct_tool_continuation msg_id={continuation_anchor_id}")
+                                continuation_anchor_id = None
                             if (timing_gate_required and self._runtime._active_web_search_queries and _unsubmitted_image_request_after_search(self._runtime, anchor_message, time.time())):
                                 logger.info(f"{self._runtime.log_prefix} image_search_pending_skip_timing_gate msg_id={anchor_message.message_id}")
                                 timing_gate_required = False
@@ -1166,6 +1195,8 @@ class MaisakaReasoningEngine:
                                         cycle_end_reason = "tool_pause"
                                         cycle_end_detail = "工具要求暂停当前思考循环。"
                                     break
+                                if _should_continue_direct_tools(self._runtime, anchor_message, tool_monitor_results):
+                                    continuation_anchor_id = str(anchor_message.message_id)
                                 cycle_end_reason = "tool_continue"
                                 cycle_end_detail = "Planner 工具执行完成，继续下一轮内部思考。"
                                 continue
