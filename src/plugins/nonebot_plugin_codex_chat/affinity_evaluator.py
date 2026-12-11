@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from typing import Any
 
 from .maibot_core.codex_llm_adapter import generate_text
-from src.common.database.affinity_store import get_or_create_affinity
+from src.common.database.affinity_store import get_or_create_affinity, effective_score, apply_score, lock_affinity_write
 from src.common.database.database import get_db_session
 from src.common.database.database_model import HimariBotAffinity
 from .mood_state import get_affinity_mood_multiplier, apply_mood_event, note_recent_emotion
@@ -80,8 +80,14 @@ def _affinity_adjustment(score: float, delta: float, mood_multiplier: float) -> 
         multiplier = 5.0 if delta > 0 else 1.5
         cap = 25.0 if delta > 0 else 10.0
     elif delta > 0:
-        multiplier = 0.6 + 4.4 * math.exp(-score / 30.0)
-        cap = 2.0 + 23.0 * math.exp(-score / 25.0)
+        knots = (2, 1.6, 1.3, 1.1, .9, .7, .55, .4, .3, .2, .1, .075, .05, .03, .015, 0)
+        index = min(14, int(score // 10))
+        multiplier = knots[index] + (knots[index + 1] - knots[index]) * (score / 10 - index)
+        budget = delta * mood_multiplier
+        gain = budget * multiplier
+        if score < 100 < score + gain:
+            gain = 100 - score + (budget - (100 - score) / multiplier) * .1
+        return gain
     else:
         multiplier = 0.35 + 0.65 * math.exp(-score / 40.0)
         cap = 10.0
@@ -191,11 +197,10 @@ async def evaluate_affinity_event(
 
 
 def _persist_evaluation(qq_id: str, kind: str, delta: float) -> bool:
-    from sqlalchemy import func, update
-
-    now = datetime.now(timezone.utc)
-    date = now.astimezone(JST).date().isoformat()
     with get_db_session() as session:
+        lock_affinity_write(session)
+        now = datetime.now(timezone.utc)
+        date = now.astimezone(JST).date().isoformat()
         record = session.get(HimariBotAffinity, qq_id)
         if record is None:
             return
@@ -204,25 +209,20 @@ def _persist_evaluation(qq_id: str, kind: str, delta: float) -> bool:
             return
         if delta and today_count >= MAX_DAILY_CHANGES:
             return
-        adjusted = _affinity_adjustment(record.affinity_score, delta, get_affinity_mood_multiplier(delta < 0))
+        adjusted = _affinity_adjustment(effective_score(record, now), delta, get_affinity_mood_multiplier(delta < 0))
         streak_day, streak = _negative_streak.get(qq_id, ("", 0))
         if streak_day != date:
             streak = 0
         if delta < 0 and streak >= 3:
             adjusted *= max(0.25, 0.75 ** (streak - 2))
-        session.execute(
-            update(HimariBotAffinity)
-            .where(HimariBotAffinity.qq_id == qq_id)
-            .values(
-                affinity_score=func.min(100.0, func.max(-20.0, HimariBotAffinity.affinity_score + adjusted)),
-                interaction_count=HimariBotAffinity.interaction_count + (1 if delta else 0),
-                daily_change_count=today_count + (1 if delta else 0),
-                daily_reset_date=date,
-                last_evaluated_at=now,
-                last_interaction_at=now,
-                updated_at=now,
-            )
-        )
+        if delta:
+            apply_score(record, adjusted, now)
+        record.interaction_count += int(bool(delta))
+        record.daily_change_count = today_count + int(bool(delta))
+        record.daily_reset_date = date
+        record.last_evaluated_at = now
+        record.last_interaction_at = now
+        record.updated_at = now
         if delta < 0:
             _negative_streak[qq_id] = (date, streak + 1)
         elif delta > 0:

@@ -86,12 +86,13 @@ def confirm_delivered(group_id: str, token: str) -> bool:
 def planner_mood_guidance(group_id: str) -> str:
     if not group_id:
         return ""
-    if not can_express(group_id):
-        return "【主动情绪表达限制】当前不要为了表达自己的情绪而主动发言；正常回答和自然接话不受影响。"
     return (
-        "【主动情绪表达】只有存在自然接话机会且主要为了表达当前情绪时，"
-        "才在reply工具设置mood_expression=true；正常回答、接话、回应@一律为false。"
-        "人格优先，不要索取关注、责怪沉默或重复表达；可以选择不说话。"
+        "【社交回应分类】正常回答、自然接话、回应@、玩梗、吐槽、附和及情绪反馈，"
+        "无论情绪强弱，reply的mood_expression均为false。"
+        "send_emoji是独立的正常社交回应，无需附加文字，不受主动宣泄配额影响。"
+        "仅当发言脱离当前聊天内容、主要为了宣泄自身心情或索取关注时，"
+        "才将reply的mood_expression设为true；不要借表情包绕过此分类。"
+        "人格优先，不要责怪沉默或重复表达；可以选择不说话。"
     )
 
 # Compatibility with the current reply/capture bridge until token propagation is wired.

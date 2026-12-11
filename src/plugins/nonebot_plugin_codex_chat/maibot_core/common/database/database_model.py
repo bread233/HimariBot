@@ -12,6 +12,7 @@ class HimariBotAffinity(SQLModel, table=True):
 
     qq_id: str = Field(primary_key=True, max_length=32)
     affinity_score: float = Field(default=10.0)
+    affinity_decay_at: Optional[datetime] = Field(default=None)
     interaction_count: int = Field(default=0)
     daily_change_count: int = Field(default=0)
     daily_reset_date: Optional[str] = Field(default=None)

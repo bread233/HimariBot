@@ -93,7 +93,7 @@ def get_tool_spec() -> ToolSpec:
                 },
                 "mood_expression": {
                     "type": "boolean",
-                    "description": "仅主动表达情绪时为true；普通回复为false。",
+                    "description": "仅脱离当前聊天内容、主要为了宣泄自身心情或索取关注时为true；正常接话、吐槽、情绪反馈和回应@均为false，与情绪强弱无关。",
                     "default": False,
                 },
             },
@@ -178,14 +178,17 @@ async def handle_tool(
                 invocation.tool_name, "该原消息已有后台生图任务，不再额外发送文字回复。",
                 structured_content={"suppressed": True, "reason": "image_job_claimed"},
             )
-    mood_expression = invocation.arguments.get("mood_expression") is True
+    mood_expression = (
+        invocation.arguments.get("mood_expression") is True
+        and not is_direct_reply_target(target_message)
+    )
     group_info = getattr(target_message.message_info, "group_info", None)
     mood_group_id = str(getattr(group_info, "group_id", "") or "")
     if mood_expression:
         from src.plugins.nonebot_plugin_codex_chat.proactive_mood import can_express
         if not mood_group_id or not can_express(mood_group_id):
             return tool_ctx.build_failure_result(
-                invocation.tool_name, "主动情绪表达受限；正常回复仍可使用。"
+                invocation.tool_name, "脱离聊天语境的主动宣泄受限；若实际是正常接话或情绪反馈，请使用mood_expression=false重新回复。"
             )
     force_quote = _should_force_quote(target_message)
     effective_set_quote = enable_reply_quote and (set_quote or force_quote)
