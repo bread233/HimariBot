@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt ./
 
 # 安装依赖
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && python -m pip check
 
 # 再复制源码
 COPY . .
@@ -100,7 +100,9 @@ COPY --from=builder /usr/local/lib/python3.12 /usr/local/lib/python3.12
 COPY --from=builder /usr/local/bin /usr/local/bin
 COPY --from=builder /app /app
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
-RUN deno --version
+RUN deno --version \
+    && python -m pip check \
+    && python -c "from importlib.metadata import version; from packaging.version import Version; assert Version(version('yt-dlp')) == Version('2026.12.06'); assert Version(version('yt-dlp-ejs')) == Version('0.9.0'); assert Version(version('websockets')) == Version('17.4'); print('yt-dlp:', version('yt-dlp'), 'EJS:', version('yt-dlp-ejs'), 'websockets:', version('websockets'))"
 
 # 安装 Playwright 浏览器（构建时完成）
 RUN python -m playwright install chromium
