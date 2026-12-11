@@ -138,6 +138,12 @@ class UniHelper:
         emoji = EMOJI_MAP[status][0 if target.adapter in ID_ADAPTERS else 1]
 
         try:
+            if target.adapter == SupportAdapter.onebot11:
+                bot = current_bot.get()
+                if (await bot.call_api("get_version_info")).get("app_name") == "SnowLuma":
+                    if not target.private:
+                        await bot.call_api("set_msg_emoji_like", message_id=int(message_id), emoji_id=emoji, set=True)
+                    return
             await uniseg.message_reaction(emoji, message_id=message_id)
         except Exception:
             logger.opt(exception=True).warning(f"reaction {emoji} to {message_id} failed, maybe not support")
