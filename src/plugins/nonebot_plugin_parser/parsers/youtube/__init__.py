@@ -5,6 +5,8 @@ from httpx import AsyncClient
 
 from ..base import Platform, BaseParser, PlatformEnum, handle, pconfig
 from ..cookie import save_cookies_with_netscape
+from ..data import VideoContent
+from ..task import PathTask
 from ...download import yt_dlp_downloader
 
 
@@ -32,7 +34,10 @@ class YouTubeParser(BaseParser):
 
     async def parse_video(self, url: str):
         video_info = await yt_dlp_downloader.extract_video_info(url, self.cookies_file)
-        author = await self._fetch_author_info(video_info.channel_id)
+        try:
+            author = await self._fetch_author_info(video_info.channel_id)
+        except Exception:
+            author = self.create_author(video_info.channel)
 
         result = self.result(
             author=author,
@@ -40,15 +45,15 @@ class YouTubeParser(BaseParser):
             timestamp=video_info.timestamp,
         )
 
-        if video_info.duration <= pconfig.duration_maximum:
-            video = yt_dlp_downloader.download_video(url, self.cookies_file)
-            result.video = self.create_video(
-                video,
-                video_info.thumbnail,
-                video_info.duration,
-            )
-        else:
-            result.contents.extend(self.create_images([video_info.thumbnail]))
+        result.video = VideoContent(
+            path_task=None,
+            cover=PathTask(self.downloader.download_img(video_info.thumbnail, ext_headers=self.headers)) if video_info.thumbnail else None,
+            duration=video_info.duration,
+        )
+        if video_info.is_live or video_info.live_status == "is_live":
+            result.extra["info"] = "正在直播"
+        elif video_info.live_status == "is_upcoming":
+            result.extra["info"] = "即将直播"
 
         return result
 

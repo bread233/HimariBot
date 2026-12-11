@@ -20,8 +20,6 @@ class VideoInfo(Struct):
     """频道名称"""
     uploader: str
     """上传者 id"""
-    duration: int
-    """时长"""
     timestamp: int
     """发布时间戳"""
     thumbnail: str
@@ -30,6 +28,9 @@ class VideoInfo(Struct):
     """简介"""
     channel_id: str
     """频道 id"""
+    duration: int | None = None
+    is_live: bool = False
+    live_status: str | None = None
 
     @property
     def author_name(self) -> str:
@@ -79,6 +80,8 @@ class YtdlpDownloader:
 
         video_info = await self.extract_video_info(url, cookiefile)
         duration = video_info.duration
+        if duration is None or video_info.is_live or video_info.live_status in ("is_live", "is_upcoming"):
+            raise IgnoreException
         if duration > pconfig.duration_maximum:
             logger.warning(f"视频时长 {duration} 秒, 超过 {pconfig.duration_maximum} 秒, 取消下载")
             raise IgnoreException
@@ -115,6 +118,9 @@ class YtdlpDownloader:
     async def download_audio(self, url: str, cookiefile: Path | None = None) -> Path:
         """Download audio by yt-dlp"""
 
+        video_info = await self.extract_video_info(url, cookiefile)
+        if video_info.duration is None or video_info.is_live or video_info.live_status in ("is_live", "is_upcoming"):
+            raise IgnoreException
         file_name = generate_file_name(url)
         audio_path = pconfig.cache_dir / f"{file_name}.flac"
         if audio_path.exists():

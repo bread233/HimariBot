@@ -99,6 +99,8 @@ RUN locale-gen zh_CN.UTF-8 || true
 COPY --from=builder /usr/local/lib/python3.12 /usr/local/lib/python3.12
 COPY --from=builder /usr/local/bin /usr/local/bin
 COPY --from=builder /app /app
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+RUN deno --version
 
 # 安装 Playwright 浏览器（构建时完成）
 RUN python -m playwright install chromium
