@@ -2,11 +2,37 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, update
+from sqlalchemy import text
 from sqlalchemy.dialects.sqlite import insert
 
 from src.common.database.database import get_db_session
 from src.common.database.database_model import HimariBotAffinity
+
+
+def effective_score(record: HimariBotAffinity, now: datetime) -> float:
+    score = record.affinity_score
+    if score <= 100 or record.affinity_decay_at is None:
+        return score
+    anchor = record.affinity_decay_at
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    excess = (score - 100) * 2 ** (-max(0, (now - anchor).total_seconds()) / 86400)
+    return 100 + excess if excess >= 0.1 else 100.0
+
+
+def apply_score(record: HimariBotAffinity, delta: float, now: datetime) -> None:
+    record.affinity_score = min(150.0, max(-20.0, effective_score(record, now) + delta))
+    if record.affinity_score > 100:
+        anchor = record.affinity_decay_at
+        if anchor is not None and anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+        record.affinity_decay_at = max(now, anchor) if anchor else now
+    else:
+        record.affinity_decay_at = None
+
+
+def lock_affinity_write(session) -> None:
+    session.execute(text("BEGIN IMMEDIATE"))
 
 
 def get_or_create_affinity(qq_id: str) -> HimariBotAffinity:
@@ -26,6 +52,7 @@ def get_or_create_affinity(qq_id: str) -> HimariBotAffinity:
         if record is None:
             raise RuntimeError("Unable to load affinity record")
         session.expunge(record)
+        record.affinity_score = effective_score(record, datetime.now(timezone.utc))
         return record
 
 
@@ -36,24 +63,18 @@ def change_affinity(qq_id: str, delta: float) -> HimariBotAffinity:
     if not math.isfinite(delta):
         raise ValueError("delta must be finite")
     get_or_create_affinity(qq_id)
-    now = datetime.now(timezone.utc)
     with get_db_session() as session:
-        session.execute(
-            update(HimariBotAffinity)
-            .where(HimariBotAffinity.qq_id == str(qq_id).strip())
-            .values(
-                affinity_score=func.min(
-                    100.0, func.max(-20.0, HimariBotAffinity.affinity_score + delta)
-                ),
-                interaction_count=HimariBotAffinity.interaction_count + 1,
-                last_interaction_at=now,
-                updated_at=now,
-            )
-        )
-        session.flush()
+        lock_affinity_write(session)
+        now = datetime.now(timezone.utc)
         record = session.get(HimariBotAffinity, str(qq_id).strip())
         if record is None:
             raise RuntimeError("Unable to load updated affinity record")
-        session.refresh(record)
+        if delta:
+            apply_score(record, delta, now)
+        record.interaction_count += 1
+        record.last_interaction_at = now
+        record.updated_at = now
+        session.flush()
         session.expunge(record)
+        record.affinity_score = effective_score(record, now)
         return record

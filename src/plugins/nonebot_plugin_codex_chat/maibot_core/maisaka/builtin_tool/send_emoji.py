@@ -56,7 +56,11 @@ def get_tool_spec() -> ToolSpec:
 
     return ToolSpec(
         name="send_emoji",
-        description="发送一个合适的表情包来辅助表达情绪。",
+        description=(
+            "发送适合当前聊天语境的表情包，可独立用于接梗、玩笑、附和、调侃、"
+            "情绪反馈和轻量社交互动，无需附加文字。"
+            "已决定参与聊天且无需提供具体文字信息时，优先考虑用表情包代替简短文字回复。"
+        ),
         parameters_schema={
             "type": "object",
             "properties": {},

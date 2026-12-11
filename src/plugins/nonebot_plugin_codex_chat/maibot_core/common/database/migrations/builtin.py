@@ -21,6 +21,7 @@ from .v12_to_v13 import migrate_v12_to_v13
 from .v13_to_v14 import migrate_v13_to_v14
 from .v14_to_v15 import migrate_v14_to_v15
 from .v15_to_v16 import migrate_v15_to_v16
+from .v16_to_v17 import migrate_v16_to_v17
 from .version_store import SQLiteUserVersionStore
 
 EMPTY_SCHEMA_VERSION = 0
@@ -39,7 +40,8 @@ V12_SCHEMA_VERSION = 12
 V13_SCHEMA_VERSION = 13
 V14_SCHEMA_VERSION = 14
 V15_SCHEMA_VERSION = 15
-LATEST_SCHEMA_VERSION = 16
+V16_SCHEMA_VERSION = 16
+LATEST_SCHEMA_VERSION = 17
 
 _LEGACY_V1_EXCLUSIVE_TABLES = (
     "chat_streams",
@@ -154,7 +156,26 @@ class LatestSchemaVersionDetector(BaseSchemaVersionDetector):
             return None
         if not snapshot.has_column("llm_usage", "prompt_cache_enabled"):
             return None
+        if not snapshot.has_column("himaribot_affinity", "affinity_decay_at"):
+            return None
         return LATEST_SCHEMA_VERSION
+
+
+class V16SchemaVersionDetector(LatestSchemaVersionDetector):
+    @property
+    def name(self) -> str:
+        return "v16_schema_detector"
+
+    def detect_version(self, snapshot: DatabaseSchemaSnapshot) -> Optional[int]:
+        if not _detect_v13_base_schema(snapshot):
+            return None
+        if not all(snapshot.has_column(table, column) for table, column in (
+            ("mai_messages", "reply_frequency"), ("llm_usage", "task_name"),
+            ("llm_usage", "prompt_cache_hit_tokens"), ("llm_usage", "prompt_cache_miss_tokens"),
+            ("llm_usage", "prompt_cache_enabled"),
+        )):
+            return None
+        return V16_SCHEMA_VERSION
 
 
 class V15SchemaVersionDetector(BaseSchemaVersionDetector):
@@ -673,6 +694,7 @@ def build_default_schema_version_detectors() -> List[BaseSchemaVersionDetector]:
 
     return [
         LatestSchemaVersionDetector(),
+        V16SchemaVersionDetector(),
         V15SchemaVersionDetector(),
         V14SchemaVersionDetector(),
         V13SchemaVersionDetector(),
@@ -811,10 +833,17 @@ def build_default_migration_registry() -> MigrationRegistry:
             ),
             MigrationStep(
                 version_from=V15_SCHEMA_VERSION,
-                version_to=LATEST_SCHEMA_VERSION,
+                version_to=V16_SCHEMA_VERSION,
                 name="v15_to_v16",
                 description="为 LLM 使用记录增加当次请求是否启用 prompt cache 计费字段。",
                 handler=migrate_v15_to_v16,
+            ),
+            MigrationStep(
+                version_from=V16_SCHEMA_VERSION,
+                version_to=LATEST_SCHEMA_VERSION,
+                name="v16_to_v17",
+                description="Add affinity decay timestamp.",
+                handler=migrate_v16_to_v17,
             ),
         ]
     )
