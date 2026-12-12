@@ -664,7 +664,11 @@ class MaisakaHeartFlowChatting:
         if onebot and not self.chat_stream.is_group_session:
             message.is_at = True
         self._update_message_trigger_state(message)
-        if not self.router.enqueue(message, mention_required=global_config.chat.mentioned_bot_reply):
+        if not self.router.enqueue(
+            message,
+            mention_required=global_config.chat.mentioned_bot_reply,
+            classify_explicit=onebot and self._running,
+        ):
             return
         self.message_cache.append(message)
         self._prune_processed_message_cache()
