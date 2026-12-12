@@ -1011,8 +1011,9 @@ async def send_session_message_with_message(
     show_log: bool = True,
     sync_to_maisaka_history: bool = False,
     maisaka_source_kind: str = "outbound_send",
+    queue_guard: Callable[[], bool] | None = None,
 ) -> Optional[SessionMessage]:
-    """统一发送一条内部消息，并返回最终发送成功的消息对象。"""
+    """发送一条消息。显式请求可提供在冷却结束后复核的发送条件。"""
     if not message.message_id:
         logger.error("[SendService] 消息缺少 message_id，无法发送")
         raise ValueError("消息缺少 message_id，无法发送")
@@ -1023,6 +1024,8 @@ async def send_session_message_with_message(
         return None
 
     async def _send() -> Optional[SessionMessage]:
+        if queue_guard is not None and not queue_guard():
+            return None
         origin_id = reply_message_id or getattr(message, "reply_to", None)
         delivery_key = (str(maisaka_source_kind), origin_id) if origin_id else None
         if delivery_is_uncertain(session_id, delivery_key):
@@ -1047,6 +1050,7 @@ async def send_session_message_with_message(
         _visible_send_cooldown_seconds(),
         _send,
         entered=False,
+        wait_for_cooldown=queue_guard is not None,
     )
     if remaining > 0:
         logger.info(
@@ -1151,6 +1155,7 @@ async def _send_to_target_with_message(
     selected_expressions: Optional[List[int]] = None,
     sync_to_maisaka_history: bool = False,
     maisaka_source_kind: str = "outbound_send",
+    queue_guard: Callable[[], bool] | None = None,
 ) -> Optional[SessionMessage]:
     """向指定目标构建并发送消息。
 
@@ -1216,6 +1221,7 @@ async def _send_to_target_with_message(
             show_log=show_log,
             sync_to_maisaka_history=sync_to_maisaka_history,
             maisaka_source_kind=maisaka_source_kind,
+            queue_guard=queue_guard,
         )
         if sent_message is not None:
             logger.debug(f"[SendService] 成功发送消息到 {stream_id}")

@@ -1218,7 +1218,7 @@ class SDKMemoryKernel:
         )
         stored_ids: List[str] = []
         episode_pending_ids: List[str] = []
-        if success:
+        if success and not getattr(import_result, "skipped", False):
             if not paragraph_hash:
                 raise RuntimeError("聊天摘要导入成功但未返回 paragraph_hash，无法执行 Episode 增量入队")
             assert self.metadata_store is not None

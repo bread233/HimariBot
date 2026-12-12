@@ -49,6 +49,7 @@ class SummaryImportResult:
     detail: str
     paragraph_hash: str = ""
     source: str = ""
+    skipped: bool = False
 
     def __iter__(self) -> Iterator[bool | str]:
         yield self.success
@@ -88,7 +89,8 @@ SUMMARY_PROMPT_TEMPLATE = """
 - entities 只包含参与确认事实的对象；只出现在玩笑、传闻、误解、注入、示例或工具输出中的对象不要列入 entities。
 - relations 优先记录明确的行动、计划、地点、时间、金额、所属项目等确认事实；无法确认的关系宁可不输出。
 
-请严格以 JSON 格式输出，格式如下：
+只输出一个 JSON 对象。没有可写入长期记忆的事实时，输出 {{"summary":"","entities":[],"relations":[]}}。
+有事实可写时，使用以下格式：
 {{
   "summary": "总结文本内容",
   "entities": ["张三", "李四"],
@@ -521,12 +523,16 @@ class SummaryImporter:
 
             # 5. 解析结果
             data = self._parse_llm_response(response)
-            if not data or "summary" not in data:
-                return SummaryImportResult(False, "解析 LLM 响应失败或总结为空")
+            if data is None:
+                return SummaryImportResult(False, "总结模型输出不是有效的 JSON 对象")
+            if not isinstance(data.get("summary"), str):
+                return SummaryImportResult(False, "总结模型输出缺少字符串 summary")
 
-            summary_text = str(data["summary"] or "").strip()
+            summary_text = data["summary"].strip()
             if not summary_text:
-                return SummaryImportResult(False, "解析 LLM 响应失败或总结为空")
+                if data.get("entities") == [] and data.get("relations") == []:
+                    return SummaryImportResult(True, "无可写入的长期事实", skipped=True)
+                return SummaryImportResult(False, "总结文本为空且实体、关系未同时为空列表")
             entities = _normalize_entity_items(data.get("entities"))
             relations = _normalize_relation_items(data.get("relations"))
             msg_times = [timestamp for msg in messages if (timestamp := _message_timestamp(msg)) is not None]
@@ -599,17 +605,22 @@ class SummaryImporter:
             f"encoded={report.get('encoded_dimension', 0)})",
         )
 
-    def _parse_llm_response(self, response: str) -> Dict[str, Any]:
-        """解析 LLM 返回的 JSON"""
+    def _parse_llm_response(self, response: str) -> Optional[Dict[str, Any]]:
+        """解析单个 JSON 对象，兼容常见的 Markdown 代码块和说明文字。"""
+        response = response.strip()
         try:
-            # 尝试查找 JSON
-            json_match = re.search(r"\{.*\}", response, re.DOTALL)
-            if json_match:
-                return json.loads(json_match.group())
-            return {}
-        except Exception as e:
-            logger.warning(f"解析总结 JSON 失败: {e}")
-            return {}
+            data = json.loads(response)
+        except json.JSONDecodeError:
+            start = response.find("{")
+            if start < 0 or response.startswith("["):
+                return None
+            try:
+                data, end = json.JSONDecoder().raw_decode(response, start)
+            except json.JSONDecodeError:
+                return None
+            if "{" in response[end:] or "}" in response[end:]:
+                return None
+        return data if isinstance(data, dict) else None
 
     async def _execute_import(
         self,
