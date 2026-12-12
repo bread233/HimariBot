@@ -1,9 +1,11 @@
 """提供 Platform IO 层的中心 Broker 管理器。"""
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from src.common.logger import get_logger
 from src.platform_io.drivers.base import PlatformIODriver
+from src.services.send_cooldown import DeliveryUncertainError, _shared, enter_transport
 
 from .dedupe import MessageDeduplicator
 from .outbound_tracker import OutboundTracker
@@ -490,6 +492,24 @@ class PlatformIOManager:
         if not drivers:
             return DeliveryBatch(internal_message_id=message.message_id, route_key=route_key)
 
+        if route_key.platform == "onebot.v11":
+            info = message.message_info
+            config = info.additional_config or {}
+            group_id = getattr(info.group_info, "group_id", None)
+            target_id = group_id or config.get("platform_io_target_user_id")
+            bot_id = route_key.account_id or getattr(info.user_info, "user_id", "")
+            if target_id and bot_id:
+                batch, _ = await _shared.targets.send(
+                    (str(bot_id), bool(group_id), str(target_id)), 0,
+                    lambda: self._send_with_drivers(message, route_key, metadata, drivers),
+                    entered=False,
+                )
+                return batch
+            raise DeliveryUncertainError(f"OneBot route identity missing: message={message.message_id}")
+
+        return await self._send_with_drivers(message, route_key, metadata, drivers)
+
+    async def _send_with_drivers(self, message, route_key, metadata, drivers):
         receipts: List[DeliveryReceipt] = []
         for driver in drivers:
             try:
@@ -513,7 +533,18 @@ class PlatformIOManager:
                 continue
 
             try:
+                enter_transport()
                 receipt = await driver.send_message(message=message, route_key=route_key, metadata=metadata)
+            except (DeliveryUncertainError, asyncio.CancelledError) as exc:
+                self._outbound_tracker.finish_tracking(DeliveryReceipt(
+                    internal_message_id=message.message_id, route_key=route_key,
+                    status=DeliveryStatus.FAILED, driver_id=driver.driver_id,
+                    driver_kind=driver.descriptor.kind, error=str(exc),
+                    metadata={"delivery_uncertain": True},
+                ))
+                raise DeliveryUncertainError(
+                    f"Platform driver delivery unknown: message={message.message_id}"
+                ) from exc
             except Exception as exc:
                 receipt = DeliveryReceipt(
                     internal_message_id=message.message_id,

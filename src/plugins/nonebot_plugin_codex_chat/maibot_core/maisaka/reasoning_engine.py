@@ -52,10 +52,9 @@ from .context_messages import (
 from .history_post_processor import process_chat_history_after_cycle
 from .history_utils import build_prefixed_message_sequence, build_session_message_visible_text
 from .reply_transaction import all_send_results_confirmed
+from .request_context import RequestState
+from .request_router import Router
 from .reply_target_guard import (
-    clear_active_reply_request_ids,
-    collect_active_reply_request_ids,
-    evaluate_reply_target,
     evaluate_runtime_target,
     is_active_direct_reply_target,
 )
@@ -76,11 +75,11 @@ from .image_authorization import validate_image_request_authorization
 from .image_threads import (
     attach_message as attach_image_thread_message,
     create_thread as create_image_thread,
-    accept_quoted_reply as accept_image_thread_reply,
+    thread_for_message as _read_image_thread,
     record_question as record_image_thread_question,
     thread_context as image_thread_context,
     reply_target_ids as image_reply_target_ids,
-    thread_for_message as image_thread_for_message,
+    # Chat can proceed without optional thread metadata.
     transition as transition_image_thread,
 )
 from .image_clarification import (
@@ -97,6 +96,15 @@ if TYPE_CHECKING:
 
 logger = get_logger("maisaka_reasoning_engine")
 
+def image_thread_for_message(session_id, msg_id):
+    """Optional prompt metadata only. Submission uses the strict store directly."""
+    try:
+        return _read_image_thread(session_id, msg_id)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        logger.warning(f"image_thread_read_failed msg_id={msg_id} error={exc}")
+        return None
+
+
 TIMING_GATE_CONTEXT_DROP_HEAD_RATIO = 0.7
 TIMING_GATE_MAX_ATTEMPTS = 3
 TIMING_GATE_TOOL_NAMES = {"continue", "no_action", "wait"}
@@ -111,6 +119,10 @@ _IMAGE_CANCEL_PATTERN = re.compile(r"(?:不(?:用|要|想)画|别画|取消(?:�
 
 
 def _requires_direct_reply(runtime: Any, message: SessionMessage) -> bool:
+    from src.services.send_cooldown import delivery_is_uncertain
+
+    if delivery_is_uncertain(getattr(runtime, "session_id", ""), message.message_id):
+        return False
     if not is_active_direct_reply_target(runtime, message):
         return False
     components = getattr(getattr(message, "raw_message", None), "components", ()) or ()
@@ -119,11 +131,16 @@ def _requires_direct_reply(runtime: Any, message: SessionMessage) -> bool:
                         for part in components))
 
 
+def _can_yield_to_pending(runtime):
+    request = getattr(runtime, "current_request", None)
+    return (request is None or request.request_kind == "Social") and runtime._has_pending_messages()
+
+
 def _should_continue_direct_tools(runtime: Any, anchor_message: SessionMessage, results: list[dict[str, Any]]) -> bool:
     """Continue only the current unanswered direct request after a successful read tool."""
     return (
         _requires_direct_reply(runtime, anchor_message)
-        and not runtime._has_pending_messages()
+        and not _can_yield_to_pending(runtime)
         and not image_request_claimed(runtime.session_id, str(anchor_message.message_id))
         and any(
             result.get("success") is True
@@ -213,9 +230,19 @@ class MaisakaReasoningEngine:
 
     def __init__(self, runtime: "MaisakaHeartFlowChatting") -> None:
         self._runtime = runtime
-        self._last_reasoning_content: str = ""
-        self._pending_image_failure_ids: set[str] = set()
-        self._image_gate_override_count = 0
+
+    @property
+    def _pending_image_failure_ids(self) -> set[str]:
+        request = self._runtime.current_request
+        return request.pending_image_failure_ids if request else set()
+
+    @property
+    def _image_gate_override_count(self) -> int:
+        return self._runtime.current_request.image_gate_override_count
+
+    @_image_gate_override_count.setter
+    def _image_gate_override_count(self, count: int) -> None:
+        self._runtime.current_request.image_gate_override_count = count
 
     @staticmethod
     def _get_runtime_manager() -> Any:
@@ -229,6 +256,41 @@ class MaisakaReasoningEngine:
 
         return get_plugin_runtime_manager()
 
+    async def _prepare_image_reply(self, request):
+        """Only stale work is cancelled. A busy store must not look like a missing thread."""
+        def read():
+            thread = _read_image_thread(request.session_id, request.source_message_id)
+            if (not thread or thread["id"] != request.image_thread_id
+                    or thread.get("latest_reply") != request.source_message_id
+                    or thread.get("job_id") or thread["status"] not in {"planning", "searching"}):
+                return None
+            return thread, image_thread_context(thread["id"])
+
+        for attempt, delay in enumerate((0, 0.1, 0.3), 1):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                request.image_snapshot = await asyncio.to_thread(read)
+                return None if request.image_snapshot else RequestState.CANCELLED
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) or 0
+                transient = isinstance(exc, sqlite3.OperationalError) and (
+                    (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                    or (not code and any(x in str(exc).lower() for x in ("locked", "busy")))
+                )
+                logger.warning(f"{self._runtime.log_prefix} image_read_error attempt={attempt} "
+                               f"msg_id={request.source_message_id} error={exc}")
+                if not transient:
+                    break
+        if request.superseded or any(
+            r.image_thread_id == request.image_thread_id for r in self._runtime.requests.pending.values()
+        ):
+            return RequestState.CANCELLED
+        request.image_unavailable = True
+        if not self._runtime.requests.dispatched_directly(request.source_message_id):
+            await self._notify_unanswered_direct_reply(request.anchor_message, image_read_failure=True)
+        return RequestState.FAILED
+
     def _sync_image_tasks(self, messages: list[SessionMessage]) -> None:
         """Keep drawing intent durable even if a new message interrupts Planner."""
         if self._runtime.chat_stream.platform != "onebot.v11":
@@ -237,32 +299,25 @@ class MaisakaReasoningEngine:
             msg_id = str(getattr(message, "message_id", "") or "")
             if msg_id not in self._runtime._active_reply_request_ids:
                 continue
-            if not validate_image_request_authorization(
-                self._runtime, message,
-                thread=(image_thread_for_message(self._runtime.session_id, msg_id)
-                        or next((t for quoted_id in image_reply_target_ids(message)
-                                 if (t := image_thread_for_message(self._runtime.session_id, quoted_id))), None)),
-            ):
+            request = getattr(self._runtime, "current_request", None)
+            if getattr(request, "image_unavailable", False):
                 continue
             uid = clarification_user_id(message)
-            # Index explicit QQ replies without altering the existing Planner behavior.
             try:
                 content = getattr(message, "processed_plain_text", "") or ""
-                if _IMAGE_NEW_REQUEST_PATTERN.search(content):
-                    create_image_thread(self._runtime.session_id, uid, msg_id)
-                quoted = [accept_image_thread_reply(self._runtime.session_id, uid,
-                                                    image_reply_target_ids(message), msg_id, content)] if (
-                    image_reply_target_ids(message) and not _IMAGE_NEW_REQUEST_PATTERN.search(content)) else []
-
-
-                matched = {item["id"]: item for item in quoted if item}
-                if len(matched) == 1:
-                    thread = next(iter(matched.values()))
-                    logger.debug(f"{self._runtime.log_prefix} image_thread_reply_routed thread={thread['id']}")
-                elif not matched and not image_reply_target_ids(message) and _IMAGE_REQUEST_PATTERN.search(content):
-                    create_image_thread(self._runtime.session_id, uid, msg_id)
+                # Quoted supplements were authenticated and persisted on receipt.
+                # Never consume the same reply again when Planner later dequeues it.
+                if not getattr(request, "image_thread_id", None):
+                    if not validate_image_request_authorization(self._runtime, message, thread=None):
+                        continue
+                    if (_IMAGE_NEW_REQUEST_PATTERN.search(content)
+                            or (not image_reply_target_ids(message) and _IMAGE_REQUEST_PATTERN.search(content))):
+                        create_image_thread(self._runtime.session_id, uid, msg_id)
             except (OSError, ValueError, sqlite3.Error) as exc:
+                if request is not None:
+                    request.image_unavailable = True
                 logger.warning(f"{self._runtime.log_prefix} image_thread_route_failed msg_id={msg_id} error={exc}")
+                continue
             task = load_image_task(self._runtime.session_id, uid)
             if task and task.get("status") in {"generating", "sending"} and task.get("submitted_msg_id"):
                 job = get_image_job_status(self._runtime.session_id, str(task["submitted_msg_id"]))
@@ -281,6 +336,8 @@ class MaisakaReasoningEngine:
                 if isinstance(getattr(part, "text", None), str)
             )
             if image_cancel_pattern.search(content):
+                if getattr(request, "request_kind", None) == "Social":
+                    continue
                 if cancel_image_task(self._runtime.session_id, uid):
                     clear_image_clarification(self._runtime.session_id, uid)
                     logger.info(f"{self._runtime.log_prefix} image_task_cancelled user_id={uid}")
@@ -297,7 +354,8 @@ class MaisakaReasoningEngine:
     def last_reasoning_content(self) -> str:
         """返回最近一轮思考文本。"""
 
-        return self._last_reasoning_content
+        request = self._runtime.current_request
+        return request.last_reasoning_content if request else ""
 
     def build_builtin_tool_handlers(self) -> dict[str, "BuiltinToolHandler"]:
         """构造 Maisaka 内置工具处理器映射。
@@ -319,10 +377,12 @@ class MaisakaReasoningEngine:
         interrupt_flag = asyncio.Event()
         interrupted = False
         self._runtime._bind_planner_interrupt_flag(interrupt_flag)
-        self._runtime._chat_loop_service.set_interrupt_flag(interrupt_flag)
         try:
+            direct = self._runtime.current_request.direct_anchor
             return await self._runtime._chat_loop_service.chat_loop_step(
-                self._runtime._chat_history,
+                self._runtime.request_history,
+                direct_anchor_id=str(direct.message_id) if direct and _requires_direct_reply(self._runtime, direct) else None,
+                planner_interrupt_flag=interrupt_flag,
                 injected_user_messages=injected_user_messages,
                 tool_definitions=tool_definitions,
                 avoid_msg_ids=self._runtime._answered_msg_ids,
@@ -335,7 +395,6 @@ class MaisakaReasoningEngine:
                 interrupt_flag,
                 interrupted=interrupted,
             )
-            self._runtime._chat_loop_service.set_interrupt_flag(None)
 
     async def _run_timing_gate_sub_agent(
         self,
@@ -383,10 +442,13 @@ class MaisakaReasoningEngine:
 
         availability_context = self._build_tool_availability_context()
         tool_specs = await self._runtime._tool_registry.list_tools(availability_context)
-        include_timing_tools = not self._is_independent_timing_gate_enabled()
+        current = getattr(self._runtime, "current_request", None)
+        include_timing_tools = (current is None or current.request_kind == "Social") and not self._is_independent_timing_gate_enabled()
         visible_builtin_tool_specs: list[ToolSpec] = []
         deferred_tool_specs: list[ToolSpec] = []
         for tool_spec in tool_specs:
+            if self._runtime.blocks_automatic_tool(tool_spec.name):
+                continue
             if tool_spec.provider_name == "maisaka_builtin":
                 is_merged_timing_tool = (
                     include_timing_tools and is_builtin_tool_in_timing_stage(tool_spec)
@@ -408,7 +470,7 @@ class MaisakaReasoningEngine:
 
         self._runtime.update_deferred_tool_specs(deferred_tool_specs)
         selected_history, _ = self._runtime._chat_loop_service.select_llm_context_messages(
-            self._runtime._chat_history,
+            self._runtime.request_history,
             request_kind="planner",
         )
         self._runtime.sync_discovered_deferred_tools_with_context(selected_history)
@@ -442,14 +504,27 @@ class MaisakaReasoningEngine:
             logger.debug(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}")
             profile_messages = []
         injected_messages.extend(profile_messages)
-        routed_thread = image_thread_for_message(self._runtime.session_id, str(anchor_message.message_id))
+        owner = getattr(self._runtime, "current_request", None)
+        try:
+            if getattr(owner, "image_unavailable", False):
+                return injected_messages + ["绘图记录暂不可用，请只使用文字回复，不要提交绘图任务。"]
+            if getattr(owner, "image_snapshot", None):
+                routed_thread, details = owner.image_snapshot
+            else:
+                routed_thread = _read_image_thread(self._runtime.session_id, str(anchor_message.message_id))
+                details = image_thread_context(routed_thread["id"]) if routed_thread else None
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            if owner is not None:
+                owner.image_unavailable = True
+            logger.warning(f"image_context_unavailable error={exc}")
+            return injected_messages + ["绘图记录暂不可用，请只使用文字回复，不要提交绘图任务。"]
         if routed_thread and (routed_thread["status"] in {"planning", "searching"} or
                               (routed_thread["status"] == "awaiting_clarification" and
                                routed_thread["deadline"] and routed_thread["deadline"] > time.time())):
             injected_messages.append(
                 f"[精确绘图 Thread] thread_id={routed_thread['id']}；原始请求 msg_id={routed_thread['root']}。"
                 "只允许继续本 Thread，禁止合并同一用户的其他绘图请求。"
-                f" 原始描述、补充与追问：{image_thread_context(routed_thread['id'])!r}。"
+                f" 原始描述、补充与追问：{details!r}。"
                 "用户回复有效时使用本轮 msg_id 继续；不能使用其他 Thread 的澄清记录。"
             )
         pending = pending_clarification_for_message(self._runtime, anchor_message)
@@ -495,7 +570,7 @@ class MaisakaReasoningEngine:
                 key.split(":", 1)[-1] for key in self._runtime._active_web_search_queries
             }
             search_results = [
-                msg for msg in self._runtime._chat_history
+                msg for msg in self._runtime.request_history
                 if isinstance(msg, ToolResultMessage) and msg.tool_name == "web_search"
                 and any(f"query={query}" in msg.content.casefold() for query in search_queries)
             ]
@@ -782,23 +857,33 @@ class MaisakaReasoningEngine:
         return all_send_results_confirmed(send_results)
 
     def _check_visible_target(self, invocation: ToolInvocation, anchor_message: SessionMessage):
+        from src.services.send_cooldown import delivery_is_uncertain
+
         media_index = str(invocation.arguments.get("media_index") or "").strip()
         raw_target_id = invocation.arguments.get("msg_id") or media_index or anchor_message.message_id
         target_message_id = str(raw_target_id or "").strip()
         if media_index.startswith("tool_result:"):
             target_message_id = str(anchor_message.message_id or "").strip()
+        owner = getattr(self._runtime, "current_request", None)
+        if (owner is not None and owner.request_kind in {"Direct", "Image"}
+                and invocation.tool_name == "send_image"):
+            target_message_id = owner.source_message_id
+        if owner is not None and owner.request_kind in {"Direct", "Image"}:
+            if target_message_id != owner.source_message_id:
+                return target_message_id, None, "different_request"
+        if getattr(owner, "superseded", False):
+            return target_message_id, None, "superseded"
+        if target_message_id in getattr(getattr(self._runtime, "requests", None), "pending", {}):
+            return target_message_id, None, "pending_request"
+        if delivery_is_uncertain(self._runtime.session_id, target_message_id):
+            return target_message_id, None, "delivery_uncertain"
         target_message = self._runtime.find_source_message_by_id(target_message_id)
         if target_message is None and target_message_id == str(anchor_message.message_id or ""):
             target_message = anchor_message
         if target_message is None:
             return target_message_id, None, "target_not_found"
-        result = evaluate_reply_target(
-            target_message,
-            current_session_id=self._runtime.session_id,
-            now_epoch=time.time(),
-            max_age_seconds=float(global_config.chat.reply_target_max_age_seconds),
-            candidate_messages=self._runtime.message_cache,
-            allow_expired_direct=is_active_direct_reply_target(self._runtime, target_message),
+        result = evaluate_runtime_target(
+            self._runtime, target_message, float(global_config.chat.reply_target_max_age_seconds), time.time(),
         )
         if result.allowed and result.reason.startswith("active_direct_expired:"):
             logger.info(
@@ -833,6 +918,7 @@ class MaisakaReasoningEngine:
                 if (
                     self._runtime._agent_state == self._runtime._STATE_WAIT
                     and not (timeout_triggered or proactive_triggered)
+                    and not self._runtime.requests.pending
                     and not silent_reply_frequency
                 ):
                     self._runtime._message_turn_scheduled = False
@@ -842,6 +928,8 @@ class MaisakaReasoningEngine:
                 if message_triggered:
                     await self._runtime._wait_for_message_quiet_period()
                     self._runtime._message_turn_scheduled = False
+                    if not self._runtime._has_pending_messages() and not (timeout_triggered or proactive_triggered or resume_triggered):
+                        continue
 
                 cached_messages = (
                     self._runtime._collect_pending_messages()
@@ -859,7 +947,25 @@ class MaisakaReasoningEngine:
                         self._runtime._chat_history.append(
                             self._build_wait_completed_message(has_new_messages=True)
                         )
-                    await self._ingest_messages(cached_messages)
+                    ingested = []
+                    for incoming in cached_messages:
+                        try:
+                            await self._ingest_messages([incoming])
+                            ingested.append(incoming)
+                        except asyncio.CancelledError:
+                            self._runtime.requests.discard(cached_messages)
+                            raise
+                        except Exception:
+                            self._runtime.requests.discard([incoming])
+                            logger.exception(
+                                f"{self._runtime.log_prefix} 消息整理失败，跳过消息 msg_id={incoming.message_id}"
+                            )
+                    if not ingested or ingested[-1] is not cached_messages[-1]:
+                        self._runtime._agent_state = self._runtime._STATE_STOP
+                        self._runtime._consume_force_next_timing_continue_reason()
+                        self._runtime._schedule_message_turn()
+                        continue
+                    cached_messages = ingested
                     anchor_message = cached_messages[-1]
                 else:
                     if resume_triggered:
@@ -886,6 +992,8 @@ class MaisakaReasoningEngine:
                         )
 
                 if silent_reply_frequency:
+                    self._runtime.requests.discard(cached_messages)
+                    self._runtime._schedule_message_turn()
                     await self._handle_silent_turn(
                         cached_messages=cached_messages,
                         timeout_triggered=timeout_triggered,
@@ -893,61 +1001,45 @@ class MaisakaReasoningEngine:
                     )
                     continue
 
-                self._runtime._active_reply_request_ids = (
-                    {str(anchor_message.message_id)} if resume_triggered else collect_active_reply_request_ids(cached_messages)
-                )
-                direct_anchor = next(
-                    (message for message in reversed(cached_messages)
-                     if getattr(message, "is_at", False) or getattr(message, "is_mentioned", False)),
-                    None,
-                )
-                direct_retry_count = 0
-                parse_retry_count = 0
-                if direct_anchor and is_active_direct_reply_target(self._runtime, direct_anchor):
-                    anchor_message = direct_anchor
-                self._sync_image_tasks(cached_messages)
-                self._runtime._image_validation_failures = set()
-                self._pending_image_failure_ids.clear()
-                self._image_gate_override_count = 0
-                self._runtime._active_web_search_queries.clear()
+                requests = self._runtime.requests
+                request = requests.start(anchor_message, cached_messages, resume=resume_triggered)
+                retried_abort = False
+                outcome = RequestState.COMPLETED
                 try:
-                    timing_gate_required = self._is_independent_timing_gate_enabled() and not resume_triggered
+                    if request.direct_anchor and not is_active_direct_reply_target(self._runtime, request.direct_anchor):
+                        request.anchor_message = anchor_message
+                    anchor_message = request.anchor_message
+                    if request.image_thread_id:
+                        stopped = await self._prepare_image_reply(request)
+                        if stopped is not None:
+                            outcome = stopped
+                            self._runtime._consume_force_next_timing_continue_reason()
+                            continue
+                    self._sync_image_tasks(cached_messages)
+                    timing_gate_required = request.request_kind == "Social" and self._is_independent_timing_gate_enabled()
                     if not timing_gate_required:
                         self._runtime._consume_force_next_timing_continue_reason()
                     round_index = 0
                     last_cycle_end_reason = ""
-                    continuation_anchor_id = None
                     while round_index < self._runtime._max_internal_rounds:
-                        if round_index > 0 and self._runtime._has_pending_messages():
+                        if round_index > 0 and _can_yield_to_pending(self._runtime):
                             await self._runtime._wait_for_message_quiet_period()
+                            if requests.pending:
+                                break
                             self._runtime._message_turn_scheduled = False
                             pending_round_messages = self._runtime._collect_pending_messages()
                             if pending_round_messages:
-                                if continuation_anchor_id is not None:
+                                if request.continuation_anchor_id is not None:
                                     timing_gate_required = self._is_independent_timing_gate_enabled()
-                                    continuation_anchor_id = None
                                 await self._ingest_messages(pending_round_messages)
-                                self._pending_image_failure_ids.clear()  # 新请求取代旧轮次的待反馈失败
-                                self._runtime._image_validation_failures = set()
-                                self._image_gate_override_count = 0
-                                self._runtime._active_web_search_queries.clear()
                                 cached_messages = pending_round_messages
                                 resume_triggered = False
-                                self._runtime._active_reply_request_ids.update(collect_active_reply_request_ids(pending_round_messages))
-                                self._sync_image_tasks(pending_round_messages)
-                                new_direct = next(
-                                    (message for message in reversed(pending_round_messages)
-                                     if getattr(message, "is_at", False) or getattr(message, "is_mentioned", False)),
-                                    None,
+                                request = requests.merge(
+                                    cached_messages,
+                                    keep_direct=is_active_direct_reply_target(self._runtime, request.direct_anchor),
                                 )
-                                direct_anchor = new_direct or direct_anchor
-                                anchor_message = (
-                                    direct_anchor if direct_anchor and is_active_direct_reply_target(self._runtime, direct_anchor)
-                                    else pending_round_messages[-1]
-                                )
-                                self._runtime._active_reply_request_ids.update(
-                                    collect_active_reply_request_ids(pending_round_messages)
-                                )
+                                anchor_message = request.anchor_message
+                                self._sync_image_tasks(cached_messages)
                                 logger.info(
                                     f"{self._runtime.log_prefix} 内部轮次开始前已合并新消息: "
                                     f"消息数={len(pending_round_messages)} 回合={round_index + 1}"
@@ -993,15 +1085,16 @@ class MaisakaReasoningEngine:
                                     f"{self._runtime.log_prefix} 本轮思考前已刷新 {refreshed_message_count} 条视觉占位历史消息"
                                 )
 
+                            continuation_anchor_id = request.continuation_anchor_id
                             if continuation_anchor_id is not None:
-                                timing_gate_required = self._is_independent_timing_gate_enabled()
+                                timing_gate_required = request.request_kind == "Social" and self._is_independent_timing_gate_enabled()
                                 if (continuation_anchor_id == str(anchor_message.message_id)
                                         and _requires_direct_reply(self._runtime, anchor_message)
-                                        and not self._runtime._has_pending_messages()
+                                        and not _can_yield_to_pending(self._runtime)
                                         and not image_request_claimed(self._runtime.session_id, continuation_anchor_id)):
                                     timing_gate_required = False
                                     logger.info(f"{self._runtime.log_prefix} direct_tool_continuation msg_id={continuation_anchor_id}")
-                                continuation_anchor_id = None
+                                request.continuation_anchor_id = None
                             if (timing_gate_required and self._runtime._active_web_search_queries and _unsubmitted_image_request_after_search(self._runtime, anchor_message, time.time())):
                                 logger.info(f"{self._runtime.log_prefix} image_search_pending_skip_timing_gate msg_id={anchor_message.message_id}")
                                 timing_gate_required = False
@@ -1066,7 +1159,7 @@ class MaisakaReasoningEngine:
                                 source_messages=cached_messages or [anchor_message],
                                 deferred_tools_reminder=deferred_tools_reminder,
                             )
-                            if direct_retry_count and _requires_direct_reply(self._runtime, anchor_message):
+                            if request.direct_retries and _requires_direct_reply(self._runtime, anchor_message):
                                 injected_user_messages.append(
                                     f"[未完成的直接@请求] msg_id={anchor_message.message_id} 尚未产生可见回复。"
                                     "必须生成与当前消息相关的可见回复，请调用 reply；允许先调用必要工具，但不得仅声称已回复或调用 finish。"
@@ -1082,10 +1175,19 @@ class MaisakaReasoningEngine:
                                 f"历史消息数={len(self._runtime._chat_history)} "
                                 f"开始时间={planner_started_at:.3f}"
                             )
-                            response = await self._run_interruptible_planner(
+                            request.planner_round += 1
+                            response = await Router.workers[request.request_kind].run(self,
                                 injected_user_messages=injected_user_messages or None,
                                 tool_definitions=action_tool_definitions,
                             )
+                            if request.image_thread_id and any(
+                                pending.image_thread_id == request.image_thread_id
+                                for pending in requests.pending.values()
+                            ):
+                                outcome = RequestState.CANCELLED
+                                cycle_end_reason = "superseded_image_reply"
+                                cycle_end_detail = "已收到同一绘图追问的新补充，使用最新消息继续。"
+                                break
                             planner_duration_ms = (time.time() - planner_started_at) * 1000
                             cycle_detail.time_records["planner"] = planner_duration_ms / 1000
                             # logger.info(
@@ -1100,17 +1202,20 @@ class MaisakaReasoningEngine:
                                 response.raw_message.content = "我应该根据我上面思考的内容进行反思，重新思考我下一步的行动，我需要分析当前场景，对话，然后直接输出我的想法："
                                 logger.info(f"{self._runtime.log_prefix} 当前思考与上一轮过于相似，已替换为重新思考提示")
 
-                            self._last_reasoning_content = reasoning_content
+                            request.last_reasoning_content = reasoning_content
+                            if any(call.func_name not in TIMING_GATE_TOOL_NAMES for call in response.tool_calls or ()):
+                                response.raw_message.request_id = request.request_id
                             self._runtime._chat_history.append(response.raw_message)
                             tool_monitor_results = []
 
                             if explicit_empty:
-                                if (direct_retry_count < 1 and round_index + 1 < self._runtime._max_internal_rounds
-                                        and not self._runtime._has_pending_messages()
+                                if (request.direct_retries < 1 and round_index + 1 < self._runtime._max_internal_rounds
+                                        and request.direct_anchor is not None
+                                        and not _can_yield_to_pending(self._runtime)
                                         and not _IMAGE_REQUEST_PATTERN.search(getattr(anchor_message, "processed_plain_text", "") or "")
                                         and _requires_direct_reply(self._runtime, anchor_message)
                                         and not image_request_claimed(self._runtime.session_id, str(anchor_message.message_id))):
-                                    direct_retry_count += 1
+                                    request.direct_retries += 1
                                     timing_gate_required = False
                                     cycle_end_reason = "direct_reply_retry"
                                     continue
@@ -1139,6 +1244,8 @@ class MaisakaReasoningEngine:
                                     )
                                     response.tool_calls = parsed_calls
                                     response.raw_message.tool_calls = parsed_calls
+                                    if any(call.func_name not in TIMING_GATE_TOOL_NAMES for call in parsed_calls):
+                                        response.raw_message.request_id = request.request_id
                                 else:
                                     logger.info(
                                         f"{self._runtime.log_prefix} Planner 输出解析失败，"
@@ -1162,9 +1269,9 @@ class MaisakaReasoningEngine:
                                     response.content or "",
                                     anchor_message,
                                 )
-                                if (direct_anchor is not None
-                                        and str(direct_anchor.message_id) in self._pending_image_failure_ids):
-                                    direct_anchor = None
+                                if (request.direct_anchor is not None
+                                        and str(request.direct_anchor.message_id) in self._pending_image_failure_ids):
+                                    request.direct_anchor = None
                                 cycle_detail.time_records["tool_calls"] = time.time() - tool_started_at
                                 if should_pause:
                                     if (
@@ -1175,13 +1282,14 @@ class MaisakaReasoningEngine:
                                             time.time() - planner_started_at
                                         )
                                     if pause_tool_name == "finish":
-                                        if (direct_retry_count < 1
+                                        if (request.direct_retries < 1
+                                                and request.direct_anchor is not None
                                                 and round_index + 1 < self._runtime._max_internal_rounds
                                                 and _requires_direct_reply(self._runtime, anchor_message)
                                                 and not image_request_claimed(self._runtime.session_id, str(anchor_message.message_id))
                                                 and not _IMAGE_REQUEST_PATTERN.search(getattr(anchor_message, "processed_plain_text", "") or "")
-                                                and not self._runtime._has_pending_messages()):
-                                            direct_retry_count += 1
+                                                and not _can_yield_to_pending(self._runtime)):
+                                            request.direct_retries += 1
                                             timing_gate_required = False
                                             cycle_end_reason = "direct_reply_retry"
                                             cycle_end_detail = "直接@请求未产生可见回复，限重试一次。"
@@ -1196,17 +1304,17 @@ class MaisakaReasoningEngine:
                                         cycle_end_detail = "工具要求暂停当前思考循环。"
                                     break
                                 if _should_continue_direct_tools(self._runtime, anchor_message, tool_monitor_results):
-                                    continuation_anchor_id = str(anchor_message.message_id)
+                                    request.continuation_anchor_id = str(anchor_message.message_id)
                                 cycle_end_reason = "tool_continue"
                                 cycle_end_detail = "Planner 工具执行完成，继续下一轮内部思考。"
                                 continue
 
                             if response.content and not response.tool_calls:
-                                if parse_retry_count >= 1:
+                                if request.parse_retries >= 1:
                                     cycle_end_reason = "empty_planner_response"
                                     cycle_end_detail = "Planner 解析失败，已达到重试上限。"
                                     break
-                                parse_retry_count += 1
+                                request.parse_retries += 1
                                 timing_gate_required = False
                             if not response.content:
                                 cycle_end_reason = "empty_planner_response"
@@ -1257,38 +1365,36 @@ class MaisakaReasoningEngine:
                                 f"打断时间={interrupted_at:.3f} "
                                 f"耗时={interrupted_at - current_stage_started_at:.3f} 秒"
                             )
+                            if request.request_kind != "Social":
+                                if (not retried_abort and self._runtime._has_pending_messages()
+                                        and not request.confirmed_ids and not request.uncertain_ids):
+                                    retried_abort = True
+                                    continue
+                                break
                             if not self._should_retry_planner_after_interrupt(
                                 round_index=round_index,
                                 max_internal_rounds=self._runtime._max_internal_rounds,
-                                has_pending_messages=self._runtime._has_pending_messages(),
+                                has_pending_messages=_can_yield_to_pending(self._runtime),
                             ):
                                 break
 
                             await self._runtime._wait_for_message_quiet_period()
+                            if requests.pending:
+                                break
                             self._runtime._message_turn_scheduled = False
                             interrupted_messages = self._runtime._collect_pending_messages()
                             if not interrupted_messages:
                                 break
 
                             await self._ingest_messages(interrupted_messages)
-                            self._pending_image_failure_ids.clear()  # 中断后新请求取代旧失败
-                            self._image_gate_override_count = 0
-                            self._runtime._active_web_search_queries.clear()
                             cached_messages = interrupted_messages
                             resume_triggered = False
-                            new_direct = next(
-                                (message for message in reversed(interrupted_messages)
-                                 if getattr(message, "is_at", False) or getattr(message, "is_mentioned", False)),
-                                None,
+                            request = requests.merge(
+                                cached_messages,
+                                keep_direct=is_active_direct_reply_target(self._runtime, request.direct_anchor),
                             )
-                            direct_anchor = new_direct or direct_anchor
-                            anchor_message = (
-                                new_direct or (direct_anchor if direct_anchor
-                                               and is_active_direct_reply_target(self._runtime, direct_anchor)
-                                               else interrupted_messages[-1])
-                            )
-                            self._runtime._active_reply_request_ids.update(collect_active_reply_request_ids(interrupted_messages))
-                            self._sync_image_tasks(interrupted_messages)
+                            anchor_message = request.anchor_message
+                            self._sync_image_tasks(cached_messages)
                             logger.info(
                                 f"{self._runtime.log_prefix} 淇濇寔娲昏穬鐘舵€侊紝璺宠繃 Timing Gate 鐩存帴閲嶈瘯 Planner: "
                                 f"鍥炲悎={round_index + 2}"
@@ -1411,8 +1517,8 @@ class MaisakaReasoningEngine:
                         await self._notify_pending_image_failures(
                             unresolved_search_msg_id=unresolved_search_msg_id
                         )
-                        if direct_anchor is not None:
-                            await self._notify_unanswered_direct_reply(direct_anchor)
+                        if request.direct_anchor is not None:
+                            await self._notify_unanswered_direct_reply(request.direct_anchor)
                         if resume_triggered:
                             uid = clarification_user_id(anchor_message)
                             task = load_image_task(self._runtime.session_id, uid)
@@ -1420,15 +1526,25 @@ class MaisakaReasoningEngine:
                                     and task.get("status") in {"planning", "searching"} and not task.get("job_id")):
                                 update_image_task(self._runtime.session_id, uid, "failed")
                                 logger.warning(f"{self._runtime.log_prefix} image_resume_exhausted original_msg_id={anchor_message.message_id}")
+                    if last_cycle_end_reason == "planner_interrupted":
+                        outcome = RequestState.CANCELLED
+                except asyncio.CancelledError:
+                    outcome = RequestState.CANCELLED
+                    raise
+                except Exception:
+                    outcome = RequestState.FAILED
+                    if not requests.pending:
+                        raise
+                    logger.exception(
+                        f"{self._runtime.log_prefix} 请求失败，继续处理排队请求 request_id={request.request_id}"
+                    )
                 finally:
-                    self._pending_image_failure_ids.clear()
-                    clear_active_reply_request_ids(self._runtime)
+                    requests.finish(request, outcome)
                     self._runtime._schedule_image_resume()
-                    self._image_gate_override_count = 0
-                    self._runtime._active_web_search_queries.clear()
                     if self._runtime._agent_state == self._runtime._STATE_RUNNING:
                         self._runtime._agent_state = self._runtime._STATE_STOP
                     if self._runtime._running:
+                        self._runtime._schedule_message_turn()
                         self._runtime._update_stage_status("等待消息", "本轮处理结束")
         except asyncio.CancelledError:
             self._runtime._log_internal_loop_cancelled()
@@ -1515,9 +1631,11 @@ class MaisakaReasoningEngine:
 
     def _get_timeout_anchor_message(self) -> Optional[SessionMessage]:
         """在 wait 超时后复用最近一条真实用户消息作为锚点。"""
-        if self._runtime.message_cache:
-            return self._runtime.message_cache[-1]
-        return None
+        return next(
+            (msg for msg in reversed(self._runtime.message_cache)
+             if not self._runtime.requests.dispatched_directly(msg.message_id)),
+            None,
+        )
 
     def _build_wait_completed_message(self, *, has_new_messages: bool) -> ToolResultMessage:
         """构造 wait 完成后的工具结果消息。"""
@@ -1712,8 +1830,17 @@ class MaisakaReasoningEngine:
         enable_mid_term_memory: bool = True,
     ) -> None:
         """裁剪聊天历史，保证用户消息数量不超过配置限制。"""
+        router = getattr(self._runtime, "router", None)
+        active_sources = router.direct_sources() if router else set()
+        active_ids = router.direct_request_ids() if router else set()
+        snapshot = [
+            msg for msg in self._runtime._chat_history
+            if str(getattr(msg, "message_id", "")) not in active_sources
+            and getattr(msg, "request_id", "") not in active_ids
+        ]
+        snapshot_ids = {id(msg) for msg in snapshot}
         process_result = process_chat_history_after_cycle(
-            self._runtime._chat_history,
+            snapshot,
             max_context_size=self._runtime._max_context_size,
             enable_context_optimization=global_config.chat.enable_context_optimization,
         )
@@ -1760,7 +1887,9 @@ class MaisakaReasoningEngine:
         elif process_result.removed_messages:
             logger.debug(f"{self._runtime.log_prefix} 中期聊天记录摘要未启用，跳过摘要生成")
 
-        self._runtime._chat_history = final_history
+        # A direct reply can arrive while the summary model is running.
+        retained = [msg for msg in self._runtime._chat_history if id(msg) not in snapshot_ids]
+        self._runtime._chat_history = [*final_history, *retained]
         if process_result.removed_count <= 0:
             return
         self._runtime._log_history_trimmed(
@@ -1796,15 +1925,15 @@ class MaisakaReasoningEngine:
         Returns:
             bool: 是否需要替换
         """
-        if not self._last_reasoning_content or not current_content:
+        if not self.last_reasoning_content or not current_content:
             logger.info(
                 f"{self._runtime.log_prefix} 跳过思考相似度判定: "
-                f"上一轮为空={not bool(self._last_reasoning_content)} "
+                f"上一轮为空={not bool(self.last_reasoning_content)} "
                 f"当前为空={not bool(current_content)} 相似度=0.00"
             )
             return False
 
-        similarity = self._calculate_similarity(current_content, self._last_reasoning_content)
+        similarity = self._calculate_similarity(current_content, self.last_reasoning_content)
         logger.debug(f"{self._runtime.log_prefix} 思考内容相似度: {similarity:.2f}")
         return similarity > 0.9
 
@@ -1826,6 +1955,7 @@ class MaisakaReasoningEngine:
 
         return ToolInvocation(
             tool_name=tool_call.func_name,
+            metadata={"request_id": self._runtime.current_request.request_id},
             arguments=dict(tool_call.args or {}),
             call_id=tool_call.call_id,
             session_id=self._runtime.session_id,
@@ -1870,7 +2000,7 @@ class MaisakaReasoningEngine:
             group_id=str(getattr(chat_stream, "group_id", "") or "").strip(),
             user_id=str(getattr(chat_stream, "user_id", "") or "").strip(),
             platform=str(getattr(chat_stream, "platform", "") or "").strip(),
-            metadata={"anchor_message": anchor_message},
+            metadata={"anchor_message": anchor_message, "request_id": self._runtime.current_request.request_id},
         )
 
     @staticmethod
@@ -2149,15 +2279,18 @@ class MaisakaReasoningEngine:
         if not history_content:
             history_content = "工具执行成功。" if result.success else f"工具 {tool_call.func_name} 执行失败。"
 
-        self._runtime._chat_history.append(
-            ToolResultMessage(
-                content=history_content,
-                timestamp=datetime.now(),
-                tool_call_id=tool_call.call_id,
-                tool_name=tool_call.func_name,
-                success=result.success,
-            )
+        request = self._runtime.current_request
+        message = ToolResultMessage(
+            content=history_content,
+            timestamp=datetime.now(),
+            tool_call_id=tool_call.call_id,
+            tool_name=tool_call.func_name,
+            success=result.success,
         )
+        if tool_call.func_name not in TIMING_GATE_TOOL_NAMES:
+            message.request_id = request.request_id
+        request.tool_history.append(message)
+        self._runtime._chat_history.append(message)
         self._append_tool_result_media_messages(tool_call, result)
 
     @staticmethod
@@ -2337,15 +2470,15 @@ class MaisakaReasoningEngine:
             visible_text = self._build_tool_result_media_visible_text(tool_call, item_index, item, media_sequence)
             media_index = self._build_tool_result_media_index(tool_call, item_index)
             self._schedule_tool_result_media_image_recognition(media_sequence, media_index)
-            self._runtime._chat_history.append(
-                SessionBackedMessage(
-                    raw_message=media_sequence,
-                    visible_text=visible_text,
-                    timestamp=datetime.now(),
-                    message_id=media_index,
-                    source_kind=TOOL_RESULT_MEDIA_SOURCE_KIND,
-                )
+            message = SessionBackedMessage(
+                raw_message=media_sequence,
+                visible_text=visible_text,
+                timestamp=datetime.now(),
+                message_id=media_index,
+                source_kind=TOOL_RESULT_MEDIA_SOURCE_KIND,
             )
+            message.request_id = self._runtime.current_request.request_id
+            self._runtime._chat_history.append(message)
 
     def _schedule_tool_result_media_image_recognition(self, media_sequence: MessageSequence, media_index: str) -> None:
         """为 tool result 拆出的图片消息调度后台识图。"""
@@ -2387,6 +2520,8 @@ class MaisakaReasoningEngine:
 
         for index in range(len(self._runtime._chat_history) - 1, -1, -1):
             message = self._runtime._chat_history[index]
+            if getattr(message, "request_id", "") != self._runtime.current_request.request_id:
+                continue
             if not isinstance(message, AssistantMessage) or not message.tool_calls:
                 continue
 
@@ -2545,18 +2680,21 @@ class MaisakaReasoningEngine:
 
     async def _notify_pending_image_failures(self, *, unresolved_search_msg_id: str | None = None) -> None:
         """本轮结束时对生图失败或检索后仍无回应的绘图请求发送一次提示。"""
+        from src.services.send_cooldown import delivery_is_uncertain
+
         pending_ids = tuple(self._pending_image_failure_ids)
         if unresolved_search_msg_id and unresolved_search_msg_id not in pending_ids:
             pending_ids += (unresolved_search_msg_id,)
         self._pending_image_failure_ids.clear()  # 包括发送失败和回执不确定，均不得自动重试
         for msg_id in pending_ids:
             try:
-                if self._runtime._has_pending_messages():
+                if _can_yield_to_pending(self._runtime):
                     logger.info(f"{self._runtime.log_prefix} image_failure_notice_skipped pending_new_messages")
                     break
                 if (
                     msg_id not in self._runtime._active_reply_request_ids
                     or msg_id in self._runtime._answered_msg_ids
+                    or delivery_is_uncertain(self._runtime.session_id, msg_id)
                     or self._runtime.chat_stream.platform != "onebot.v11"
                     or image_request_claimed(self._runtime.session_id, msg_id)
                 ):
@@ -2579,7 +2717,7 @@ class MaisakaReasoningEngine:
                         f"target_msg_id={msg_id} reason={guard.reason}"
                     )
                     continue
-                if self._runtime._has_pending_messages():
+                if _can_yield_to_pending(self._runtime):
                     logger.info(f"{self._runtime.log_prefix} image_failure_notice_skipped pending_new_messages")
                     break
                 search_fallback = msg_id == unresolved_search_msg_id
@@ -2614,7 +2752,7 @@ class MaisakaReasoningEngine:
                     ),
                 )
                 if sent is not None:
-                    self._runtime._answered_msg_ids.add(msg_id)
+                    self._runtime.record_delivery(msg_id)
                     if not search_fallback:
                         update_image_task(self._runtime.session_id, clarification_user_id(target), "failed")
                     if search_fallback:
@@ -2629,6 +2767,7 @@ class MaisakaReasoningEngine:
                         f"target_msg_id={msg_id}"
                     )
             except send_service.DeliveryUncertainError:
+                self._runtime.record_delivery(msg_id, uncertain=True)
                 logger.warning(
                     f"{self._runtime.log_prefix} image_failure_notice_delivery_uncertain "
                     f"target_msg_id={msg_id}; no retry"
@@ -2639,22 +2778,30 @@ class MaisakaReasoningEngine:
                     f"target_msg_id={msg_id}; no retry"
                 )
 
-    async def _notify_unanswered_direct_reply(self, target: SessionMessage) -> None:
-        """直接@请求在 Planner 结束后仍无可见结果时，最多发送一次失败提示。"""
+    async def _notify_unanswered_direct_reply(self, target: SessionMessage, *, image_read_failure=False) -> None:
+        """Send one guarded failure notice, never retry ambiguous delivery."""
         msg_id = str(getattr(target, "message_id", "") or "")
-        if (not _requires_direct_reply(self._runtime, target)
-                or self._runtime._has_pending_messages()
+        if image_read_failure:
+            from src.services.send_cooldown import delivery_is_uncertain
+            owner = self._runtime.current_request
+            if (not owner or not owner.image_thread_id or owner.source_message_id != msg_id
+                    or msg_id not in owner.active_reply_request_ids or msg_id in self._runtime._answered_msg_ids
+                    or delivery_is_uncertain(self._runtime.session_id, msg_id)):
+                return
+        if ((not image_read_failure and not _requires_direct_reply(self._runtime, target))
+                or _can_yield_to_pending(self._runtime)
                 or self._runtime.chat_stream.platform != "onebot.v11"
                 or image_request_claimed(self._runtime.session_id, msg_id)
-                or _IMAGE_REQUEST_PATTERN.search(getattr(target, "processed_plain_text", "") or "")):
+                or (not image_read_failure and _IMAGE_REQUEST_PATTERN.search(getattr(target, "processed_plain_text", "") or ""))):
             return
         guard = evaluate_runtime_target(
             self._runtime, target,
             float(global_config.chat.reply_target_max_age_seconds), time.time(),
         )
-        if not guard.allowed or self._runtime._has_pending_messages():
+        if not guard.allowed or _can_yield_to_pending(self._runtime):
             return
-        notice = "这次没有成功生成回复，请再发一次消息。"
+        notice = ("暂时无法读取绘图记录，这次没有提交绘图。请稍后重新发送绘图请求。"
+                  if image_read_failure else "这次没有成功生成回复，请再发一次消息。")
         try:
             sent = await send_service._send_to_target_with_message(
                 message_sequence=MessageSequence([TextComponent(notice)]),
@@ -2667,9 +2814,10 @@ class MaisakaReasoningEngine:
                 maisaka_source_kind="direct_reply_failure_notice",
             )
             if sent is not None:
-                self._runtime._answered_msg_ids.add(msg_id)
+                self._runtime.record_delivery(msg_id)
                 logger.warning(f"{self._runtime.log_prefix} direct_reply_failure_notice_sent msg_id={msg_id}")
         except send_service.DeliveryUncertainError:
+            self._runtime.record_delivery(msg_id, uncertain=True)
             logger.warning(f"{self._runtime.log_prefix} direct_reply_failure_notice_uncertain msg_id={msg_id}; no retry")
         except Exception:
             logger.exception(f"{self._runtime.log_prefix} direct_reply_failure_notice_failed msg_id={msg_id}; no retry")
@@ -2720,6 +2868,12 @@ class MaisakaReasoningEngine:
         total_tool_count = len(tool_calls)
         for tool_index, tool_call in enumerate(tool_calls, start=1):
             invocation = self._build_tool_invocation(tool_call, latest_thought)
+            blocks_automatic_tool = getattr(self._runtime, "blocks_automatic_tool", lambda _: False)
+            if blocks_automatic_tool(invocation.tool_name):
+                result = ToolExecutionResult(tool_name=invocation.tool_name, success=False,
+                                             error_message="该动作须由用户明确请求。")
+                self._append_tool_execution_result(tool_call, result)
+                continue
             if invocation.tool_name == "web_search":
                 query = " ".join(str(invocation.arguments.get("query") or "").split()).casefold()
                 seen_queries = self._runtime._active_web_search_queries
@@ -2790,6 +2944,9 @@ class MaisakaReasoningEngine:
                     return True, "finish", tool_result_summaries, tool_monitor_results
 
                 guarded_msg_id, _, guard_error = self._check_visible_target(invocation, anchor_message)
+                if guard_error == "delivery_uncertain":
+                    self._runtime.record_delivery(guarded_msg_id, uncertain=True)
+                    return True, "delivery_uncertain", tool_result_summaries, tool_monitor_results
                 if guard_error:
                     logger.info(
                         f"{self._runtime.log_prefix} maibot_visible_target_rejected "
@@ -2816,7 +2973,7 @@ class MaisakaReasoningEngine:
             if invocation.tool_name == "ocr_image":
                 target_msg_id = invocation.arguments.get("message_id", "")
                 if target_msg_id:
-                    for msg in self._runtime._chat_history:
+                    for msg in self._runtime.current_request.tool_history:
                         if isinstance(msg, ToolResultMessage) and msg.tool_name == "ocr_image" and msg.success:
                             text = msg.content.strip()
                             if text and text != "OCR 未识别到文字。":
@@ -2825,7 +2982,7 @@ class MaisakaReasoningEngine:
                                     f"message_id={target_msg_id}"
                                 )
                                 guard_msg_id = self._check_ocr_finish_guard_conditions(
-                                    self._runtime._chat_history, anchor_message
+                                    self._runtime.current_request.tool_history, anchor_message
                                 )
                                 if guard_msg_id:
                                     logger.info(
@@ -2833,7 +2990,7 @@ class MaisakaReasoningEngine:
                                         f"message_id={guard_msg_id}"
                                     )
                                     reply_tool_call = ToolCall(
-                                        id=f"force_reply_{uuid.uuid4().hex[:8]}",
+                                        call_id=f"force_reply_{uuid.uuid4().hex[:8]}",
                                         func_name="reply",
                                         args={"msg_id": guard_msg_id},
                                     )
@@ -2852,7 +3009,10 @@ class MaisakaReasoningEngine:
                                             reply_invocation, execution_context
                                         )
                                     if self._visible_delivery_succeeded(reply_result):
-                                        self._runtime._answered_msg_ids.add(guard_msg_id)
+                                        self._runtime.record_delivery(guard_msg_id)
+                                    elif guard_error == "delivery_uncertain" or reply_result.metadata.get("delivery_uncertain"):
+                                        self._runtime.record_delivery(guard_msg_id, uncertain=True)
+                                        return True, "delivery_uncertain", tool_result_summaries, tool_monitor_results
                                     self._append_tool_execution_result(reply_tool_call, reply_result)
                                     tool_result_summaries.append(
                                         self._build_tool_result_summary(reply_tool_call, reply_result)
@@ -2862,7 +3022,7 @@ class MaisakaReasoningEngine:
                                             reply_tool_call,
                                             reply_invocation,
                                             reply_result,
-                                            tool_duration_ms=0.0,
+                                            duration_ms=0.0,
                                             tool_spec=tool_spec_map.get("reply"),
                                         )
                                     )
@@ -2885,18 +3045,36 @@ class MaisakaReasoningEngine:
                                             tool_call,
                                             invocation,
                                             dup_result,
-                                            tool_duration_ms=0.0,
+                                            duration_ms=0.0,
                                             tool_spec=tool_spec_map.get("ocr_image"),
                                         )
                                     )
                                 continue
 
+            question_snapshot = None
+            question_source = str(invocation.arguments.get("msg_id") or "")
+            if invocation.tool_name == "reply" and invocation.arguments.get("image_clarification") is True:
+                snapshot = getattr(self._runtime.current_request, "image_snapshot", None)
+                question_snapshot = snapshot[0] if snapshot else image_thread_for_message(
+                    self._runtime.session_id, question_source
+                )
             result = await self._runtime._tool_registry.invoke(invocation, execution_context)
-            if invocation.tool_name == "web_search" and image_request and task:
+            if (invocation.tool_name == "web_search" and image_request and task
+                    and task.get("original_msg_id") == str(anchor_message.message_id)):
                 update_image_task(
                     self._runtime.session_id, clarification_user_id(anchor_message), "searching",
                     query=search_key, evidence=result.get_history_content() if result.success else None,
                 )
+            visible_delivery_succeeded = (
+                invocation.tool_name in VISIBLE_TOOL_NAMES and self._visible_delivery_succeeded(result)
+            )
+            if visible_delivery_succeeded:
+                answered_target = str(invocation.arguments.get("_guard_target_msg_id") or "").strip()
+                if answered_target:
+                    self._runtime.record_delivery(answered_target)
+            elif result.metadata.get("delivery_uncertain"):
+                uncertain_id = str(invocation.arguments.get("_guard_target_msg_id") or anchor_message.message_id)
+                self._runtime.record_delivery(uncertain_id, uncertain=True)
             if is_unexpanded_tool and not result.success:
                 result = self._append_deferred_tool_parameter_hint(result)
             tool_duration_ms = (time.time() - tool_started_at) * 1000
@@ -2935,10 +3113,6 @@ class MaisakaReasoningEngine:
             if not result.success and tool_call.func_name == "reply":
                 logger.warning(f"{self._runtime.log_prefix} 回复工具未生成可见消息，将继续下一轮循环")
 
-            visible_delivery_succeeded = (
-                invocation.tool_name in VISIBLE_TOOL_NAMES
-                and self._visible_delivery_succeeded(result)
-            )
             if visible_delivery_succeeded:
                 if (invocation.tool_name == "reply" and invocation.arguments.get("image_clarification") is True
                         and self._runtime.chat_stream.platform == "onebot.v11"):
@@ -2948,14 +3122,17 @@ class MaisakaReasoningEngine:
                         if (target is not None and invocation.arguments.get("image_clarification_new_request") is True
                                 and not image_thread_for_message(self._runtime.session_id, str(target.message_id))):
                             start_image_task(self._runtime.session_id, target, new_request=True)
-                        if target is not None and (thread := image_thread_for_message(
-                                self._runtime.session_id, str(target.message_id))):
+                        if target is not None and question_snapshot:
                             sent_ids = (result.metadata or {}).get("sent_message_ids") or []
                             if sent_ids:
-                                record_image_thread_question(thread["id"], self._runtime.session_id,
-                                    clarification_user_id(target), sent_ids,
-                                    target.processed_plain_text or "", question)
-                        if target is not None and not image_thread_for_message(
+                                saved = record_image_thread_question(
+                                    question_snapshot["id"], self._runtime.session_id,
+                                    clarification_user_id(target), sent_ids, target.processed_plain_text or "",
+                                    question, expected_version=question_snapshot["version"], source_id=question_source,
+                                )
+                                if not saved:
+                                    logger.warning(f"{self._runtime.log_prefix} stale_image_question msg_id={question_source}")
+                        elif target is not None and not image_thread_for_message(
                                 self._runtime.session_id, str(target.message_id)) and save_image_clarification(
                             self._runtime.session_id, target, question,
                             new_request=invocation.arguments.get("image_clarification_new_request") is True,
@@ -2970,21 +3147,16 @@ class MaisakaReasoningEngine:
                                     thread = create_image_thread(self._runtime.session_id, uid, str(target.message_id))
                                 sent_ids = (result.metadata or {}).get("sent_message_ids") or []
                                 if thread and sent_ids:
-                                    record_image_thread_question(thread["id"], self._runtime.session_id,
-                                                                 uid, sent_ids, target.processed_plain_text or "", question)
-
-
-
-
+                                    record_image_thread_question(
+                                        thread["id"], self._runtime.session_id, uid, sent_ids,
+                                        target.processed_plain_text or "", question,
+                                        expected_version=0, source_id=question_source,
+                                    )
                             except (OSError, ValueError, sqlite3.Error) as exc:
                                 logger.warning(f"{self._runtime.log_prefix} image_thread_question_index_failed error={exc}")
                             logger.info(f"{self._runtime.log_prefix} image_clarification_waiting user_id={clarification_user_id(target)}")
-                    except (OSError, RuntimeError) as exc:
+                    except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
                         logger.warning(f"{self._runtime.log_prefix} image_clarification_save_failed: {exc}")
-                answered_target = str(invocation.arguments.get("msg_id") or "").strip()
-                if answered_target:
-                    self._runtime._answered_msg_ids.add(answered_target)
-                    self._pending_image_failure_ids.discard(answered_target)
                 logger.info(
                     f"{self._runtime.log_prefix} maibot_visible_delivery_completed "
                     f"tool={invocation.tool_name} target_msg_id={answered_target or '-'}"
@@ -2992,9 +3164,11 @@ class MaisakaReasoningEngine:
                 return True, "finish", tool_result_summaries, tool_monitor_results
 
             if bool(result.metadata.get("pause_execution", False)):
+                if result.metadata.get("delivery_uncertain"):
+                    return True, "delivery_uncertain", tool_result_summaries, tool_monitor_results
                 if invocation.tool_name == "finish":
                     guard_msg_id = self._check_ocr_finish_guard_conditions(
-                        self._runtime._chat_history, anchor_message
+                        self._runtime.current_request.tool_history, anchor_message
                     )
                     if guard_msg_id:
                         logger.info(
@@ -3004,7 +3178,7 @@ class MaisakaReasoningEngine:
                         tool_result_summaries.pop()
                         tool_monitor_results.pop()
                         reply_tool_call = ToolCall(
-                            id=f"force_reply_{uuid.uuid4().hex[:8]}",
+                            call_id=f"force_reply_{uuid.uuid4().hex[:8]}",
                             func_name="reply",
                             args={"msg_id": guard_msg_id},
                         )
@@ -3023,7 +3197,10 @@ class MaisakaReasoningEngine:
                                 reply_invocation, execution_context
                             )
                         if self._visible_delivery_succeeded(reply_result):
-                            self._runtime._answered_msg_ids.add(guard_msg_id)
+                            self._runtime.record_delivery(guard_msg_id)
+                        elif guard_error == "delivery_uncertain" or reply_result.metadata.get("delivery_uncertain"):
+                            self._runtime.record_delivery(guard_msg_id, uncertain=True)
+                            return True, "delivery_uncertain", tool_result_summaries, tool_monitor_results
                         self._append_tool_execution_result(reply_tool_call, reply_result)
                         tool_result_summaries.append(
                             self._build_tool_result_summary(reply_tool_call, reply_result)
@@ -3033,7 +3210,7 @@ class MaisakaReasoningEngine:
                                 reply_tool_call,
                                 reply_invocation,
                                 reply_result,
-                                tool_duration_ms=(time.time() - tool_started_at) * 1000,
+                                duration_ms=(time.time() - tool_started_at) * 1000,
                                 tool_spec=tool_spec_map.get("reply"),
                             )
                         )

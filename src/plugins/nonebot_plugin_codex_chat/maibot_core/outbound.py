@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from contextvars import ContextVar, Token
+from contextvars import Token
 from dataclasses import dataclass
 from typing import Any
+from src.services.send_cooldown import _shared
 
 
 @dataclass(slots=True)
@@ -16,7 +17,11 @@ class CapturedOutboundMessage:
     mood_reservation: str | None = None
 
 
-_current_mood_reservation: ContextVar[str | None] = ContextVar("maibot_mood_reservation", default=None)
+_current_mood_reservation = _shared.mood_reservation
+
+
+def get_mood_reservation() -> str | None:
+    return _current_mood_reservation.get()
 
 
 def set_mood_reservation(value: str | None) -> Token[str | None]:
@@ -27,10 +32,7 @@ def reset_mood_reservation(token: Token[str | None]) -> None:
     _current_mood_reservation.reset(token)
 
 
-_current_outbound_buffer: ContextVar[list[CapturedOutboundMessage] | None] = ContextVar(
-    "maibot_outbound_buffer",
-    default=None,
-)
+_current_outbound_buffer = _shared.outbound_buffer
 
 
 class OutboundCapture(AbstractContextManager["OutboundCapture"]):

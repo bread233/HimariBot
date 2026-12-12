@@ -145,7 +145,16 @@ async def handle_tool(
     if tool_ctx.runtime.chat_stream.platform != "onebot.v11":
         return validation_failure("当前仅支持 QQ 生图。")
     original_msg_id = message_id
-    image_thread = thread_for_message(tool_ctx.runtime.session_id, message_id)
+    import sqlite3
+    owner = getattr(tool_ctx.runtime, "current_request", None)
+    if getattr(owner, "image_unavailable", False):
+        return validation_failure("绘图记录暂不可用，本次仅支持文字回复。")
+    try:
+        image_thread = thread_for_message(tool_ctx.runtime.session_id, message_id)
+    except (OSError, sqlite3.Error):
+        return validation_failure("无法核实绘图归属，任务未提交。")
+    if image_thread and image_thread.get("latest_reply") not in (None, message_id):
+        return validation_failure("请使用同一绘图请求的最新补充消息。")
     if not validate_image_request_authorization(tool_ctx.runtime, target, thread=image_thread):
         return validation_failure("绘图请求未明确发给当前机器人，拒绝提交任务。")
     if image_thread and (image_thread["status"] in IMAGE_THREAD_TERMINAL or image_thread["job_id"]):

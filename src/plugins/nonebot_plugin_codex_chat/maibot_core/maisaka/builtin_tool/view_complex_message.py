@@ -44,7 +44,7 @@ def _find_context_message_by_id(tool_ctx: BuiltinToolRuntimeContext, message_id:
     if not normalized_message_id:
         return None
 
-    for history_message in reversed(tool_ctx.runtime._chat_history):
+    for history_message in reversed(tool_ctx.runtime.request_history):
         if str(getattr(history_message, "message_id", "") or "").strip() != normalized_message_id:
             continue
         if isinstance(history_message, SessionBackedMessage):

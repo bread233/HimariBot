@@ -169,6 +169,8 @@ async def _search_searxng(
 
 
 async def _search_codexcli(query: str, config: Any) -> ToolExecutionResult:
+    from src.plugins.nonebot_plugin_codex_chat.codex_process import CodexProcessError, run_codex_process
+
     logger.info(f"codex_chat_web_search_codexcli_start query={query}")
     started = time.perf_counter()
 
@@ -178,7 +180,7 @@ async def _search_codexcli(query: str, config: Any) -> ToolExecutionResult:
     )
 
     try:
-        process = await asyncio.create_subprocess_exec(
+        returncode, stdout, stderr = await run_codex_process(
             "docker",
             "exec",
             "-i",
@@ -194,9 +196,8 @@ async def _search_codexcli(query: str, config: Any) -> ToolExecutionResult:
             config.codex_chat_workdir,
             "--skip-git-repo-check",
             "-",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            timeout=config.codex_chat_timeout,
+            input_text=prompt,
         )
     except FileNotFoundError:
         elapsed = time.perf_counter() - started
@@ -207,14 +208,7 @@ async def _search_codexcli(query: str, config: Any) -> ToolExecutionResult:
             content=json.dumps({"provider": "none", "query": query, "error": "docker_not_found"}, ensure_ascii=False),
         )
 
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(input=prompt.encode("utf-8")),
-            timeout=config.codex_chat_timeout,
-        )
     except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
         elapsed = time.perf_counter() - started
         logger.warning(f"codex_chat_web_search_codexcli_failed error=timeout elapsed={elapsed:.3f}")
         return ToolExecutionResult(
@@ -222,13 +216,20 @@ async def _search_codexcli(query: str, config: Any) -> ToolExecutionResult:
             success=False,
             content=json.dumps({"provider": "none", "query": query, "error": "timeout"}, ensure_ascii=False),
         )
+    except CodexProcessError:
+        logger.exception("codex_chat_web_search_codexcli_failed error=process_error")
+        return ToolExecutionResult(
+            tool_name="web_search",
+            success=False,
+            content=json.dumps({"provider": "none", "query": query, "error": "process_error"}, ensure_ascii=False),
+        )
 
     out_text = stdout.decode("utf-8", errors="ignore").strip()
-    if process.returncode != 0 or not out_text:
+    if returncode != 0 or not out_text:
         elapsed = time.perf_counter() - started
         logger.warning(
             f"codex_chat_web_search_codexcli_failed error=process_error "
-            f"returncode={process.returncode} elapsed={elapsed:.3f}"
+            f"returncode={returncode} elapsed={elapsed:.3f}"
         )
         return ToolExecutionResult(
             tool_name="web_search",

@@ -10,9 +10,9 @@ _DB = Path("/app/data/nonebot_chat_agent/generated_images/image_threads.sqlite3"
 TERMINAL = frozenset({"sent", "failed", "send_failed", "cancelled", "timed_out"})
 STATES = TERMINAL | {"planning", "searching", "awaiting_clarification", "queued", "generating", "sending", "delivery_uncertain"}
 
-def _connect():
+def _connect(*, timeout=15):
     _DB.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(_DB), timeout=15)
+    db = sqlite3.connect(str(_DB), timeout=timeout)
     db.row_factory = sqlite3.Row
     db.execute("""CREATE TABLE IF NOT EXISTS threads (
         id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL,
@@ -30,18 +30,32 @@ def _connect():
     db.execute("""CREATE TABLE IF NOT EXISTS thread_context (
         thread_id TEXT PRIMARY KEY, request TEXT NOT NULL DEFAULT '',
         question TEXT NOT NULL DEFAULT '', supplements TEXT NOT NULL DEFAULT '[]')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS clarification_turn (
+        thread_id TEXT PRIMARY KEY, question_ids TEXT NOT NULL, latest_reply TEXT, accept_until REAL NOT NULL)""")
     return db
 
 def _dict(row):
     return dict(row) if row is not None else None
+
+def cancellable_threads(session, owner):
+    """Return this user's jobs whose send has not started."""
+    with _connect(timeout=0.15) as db:
+        return [dict(row) for row in db.execute("""
+            SELECT * FROM threads WHERE session=? AND owner=? AND status IN
+                ('planning', 'searching', 'awaiting_clarification', 'queued', 'generating')
+            ORDER BY created
+        """, (session, owner))]
+
 
 def get_thread(thread_id):
     with _connect() as db:
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
 
 def thread_for_message(session, msg_id):
-    with _connect() as db:
-        return _dict(db.execute("""SELECT t.* FROM threads t JOIN messages m ON m.thread_id=t.id
+    with _connect(timeout=0.15) as db:
+        return _dict(db.execute("""SELECT t.*, c.latest_reply FROM threads t
+            JOIN messages m ON m.thread_id=t.id
+            LEFT JOIN clarification_turn c ON c.thread_id=t.id
             WHERE m.session=? AND m.msg_id=?""", (session, msg_id)).fetchone())
 
 def quoted_clarification_thread(session, owner, quote_id):
@@ -55,7 +69,7 @@ def quoted_clarification_thread(session, owner, quote_id):
             (session, quote_id, owner, time.time())).fetchone())
 
 def thread_context(thread_id):
-    with _connect() as db:
+    with _connect(timeout=0.15) as db:
         row = db.execute("SELECT * FROM thread_context WHERE thread_id=?", (thread_id,)).fetchone()
         if row is None:
             return None
@@ -64,7 +78,8 @@ def thread_context(thread_id):
         return data
 
 
-def record_question(thread_id, session, owner, msg_ids, request, question, *, now=None):
+def record_question(thread_id, session, owner, msg_ids, request, question, *, now=None,
+                    expected_version=None, source_id=None):
     """Atomically index delivered bot questions and refresh only this live thread."""
     now = time.time() if now is None else float(now)
     ids = [str(mid) for mid in msg_ids if str(mid)]
@@ -77,6 +92,14 @@ def record_question(thread_id, session, owner, msg_ids, request, question, *, no
                 or t["status"] in TERMINAL or t["job_id"]
                 or (t["status"] == "awaiting_clarification" and t["deadline"] <= now)):
             return None
+        if expected_version is not None and t["version"] != expected_version:
+            return None
+        if source_id is not None:
+            turn = db.execute("SELECT latest_reply FROM clarification_turn WHERE thread_id=?",
+                              (thread_id,)).fetchone()
+            current_source = (turn and turn["latest_reply"]) or t["root"]
+            if source_id != current_source:
+                return None
         for mid in ids:
             old = db.execute("SELECT thread_id,role FROM messages WHERE session=? AND msg_id=?",
                              (session, mid)).fetchone()
@@ -87,15 +110,20 @@ def record_question(thread_id, session, owner, msg_ids, request, question, *, no
             ON CONFLICT(thread_id) DO UPDATE SET
             request=CASE WHEN request='' THEN excluded.request ELSE request END,
             question=excluded.question""", (thread_id, request, question))
+        db.execute("""INSERT OR REPLACE INTO clarification_turn(thread_id, question_ids, accept_until)
+                      VALUES (?,?,?)""", (thread_id, json.dumps(ids), now + 300))
         db.execute("""UPDATE threads SET status='awaiting_clarification', deadline=?,
             version=version+1 WHERE id=?""", (now + 300, thread_id))
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
 
 
-def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None):
+def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, authorize=None):
     """Receipt and timeout compete under one SQLite write lock."""
     now = time.time() if now is None else float(now)
-    with _connect() as db:
+    quote_ids = set(quote_ids)
+    if not msg_id or not quote_ids:
+        return None
+    with _connect(timeout=0.15) as db:
         db.execute("BEGIN IMMEDIATE")
         matches = db.execute("""SELECT DISTINCT t.* FROM threads t
             JOIN messages m ON m.thread_id=t.id WHERE m.session=? AND m.role='bot'
@@ -105,20 +133,35 @@ def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None):
         if len(matches) != 1:
             return None
         t = matches[0]
-        if t["status"] != "awaiting_clarification" or t["deadline"] is None or t["deadline"] <= now:
+        if t["job_id"] or (authorize is not None and not authorize(dict(t))):
             return None
-        old = db.execute("SELECT thread_id FROM messages WHERE session=? AND msg_id=?",
+        turn = db.execute("SELECT * FROM clarification_turn WHERE thread_id=?", (t["id"],)).fetchone()
+        if turn and not quote_ids.issubset(json.loads(turn["question_ids"])):
+            return None
+        if t["status"] == "awaiting_clarification":
+            if t["deadline"] is None or t["deadline"] <= now:
+                return None
+        elif not (turn and turn["latest_reply"] and now < turn["accept_until"]
+                  and t["status"] in {"planning", "searching"}):
+            return None
+        old = db.execute("SELECT thread_id,role FROM messages WHERE session=? AND msg_id=?",
                          (session, msg_id)).fetchone()
         if old:
-            return _dict(t) if old["thread_id"] == t["id"] else None
+            # Replays cannot reopen a question or replace the newest supplement.
+            return None
         db.execute("INSERT INTO messages VALUES (?,?,?,'user')", (session, msg_id, t["id"]))
         context = db.execute("SELECT supplements FROM thread_context WHERE thread_id=?", (t["id"],)).fetchone()
-        if context:
-            supplements = json.loads(context["supplements"])
-            supplements.append(text[:2000])
-            db.execute("UPDATE thread_context SET supplements=? WHERE thread_id=?",
-                       (json.dumps(supplements, ensure_ascii=False), t["id"]))
-        # A valid clarification answer resumes planning; it is no longer waiting on the user.
+        supplements = json.loads(context["supplements"]) if context else []
+        if not isinstance(supplements, list):
+            raise ValueError("Invalid clarification history")
+        supplements.append(text[:2000])
+        db.execute("""INSERT INTO thread_context(thread_id, supplements) VALUES (?,?)
+                      ON CONFLICT(thread_id) DO UPDATE SET supplements=excluded.supplements""",
+                   (t["id"], json.dumps(supplements, ensure_ascii=False)))
+        # Older databases have no turn record until the first accepted reply.
+        db.execute("""INSERT INTO clarification_turn(thread_id, question_ids, latest_reply, accept_until)
+                      VALUES (?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET latest_reply=excluded.latest_reply""",
+                   (t["id"], json.dumps(sorted(quote_ids)), msg_id, turn["accept_until"] if turn else t["deadline"]))
         db.execute("UPDATE threads SET status='planning', deadline=NULL, version=version+1 WHERE id=?", (t["id"],))
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (t["id"],)).fetchone())
 
@@ -189,13 +232,19 @@ def advance_job(job_id, status):
     return transition(thread["id"], thread["version"], status)
 
 
-def bind_job(thread_id, job_id):
+def bind_job(thread_id, job_id, source_id=None):
     thread = get_thread(thread_id)
     if (not thread or thread["status"] in TERMINAL or thread["job_id"]
             or (thread["status"] == "awaiting_clarification" and thread["deadline"] <= time.time())):
         return None
     if thread["status"] not in {"planning", "searching", "awaiting_clarification"}:
         return None
+    if source_id is not None:
+        source = thread_for_message(thread["session"], source_id)
+        if (not source or source["id"] != thread_id
+                or source["latest_reply"] not in (None, source_id)):
+            return None
+    # A supplement arriving after this check changes the version and fails the CAS.
     return transition(thread_id, thread["version"], "queued", job_id=job_id)
 
 
@@ -242,7 +291,7 @@ def timeout_notice_status(thread_id):
         return row["status"] if row else None
 
 
-def transition(thread_id, version, status, *, deadline=None, job_id=None):
+def transition(thread_id, version, status, *, deadline=None, job_id=None, from_status=None):
     """CAS prevents stale continuations or timeout checks from reviving terminal tasks."""
     if status not in STATES or (status == "awaiting_clarification" and deadline is None):
         raise ValueError("Invalid status or missing clarification deadline")
@@ -250,6 +299,7 @@ def transition(thread_id, version, status, *, deadline=None, job_id=None):
         db.execute("BEGIN IMMEDIATE")
         t = db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
         if (not t or t["version"] != version or t["status"] in TERMINAL
+                or (from_status is not None and t["status"] not in from_status)
                 or (t["status"] == "awaiting_clarification" and t["deadline"] <= time.time()
                     and status != "timed_out")):
             return None

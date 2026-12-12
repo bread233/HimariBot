@@ -210,6 +210,7 @@ def normalize_tool_result_order(
 
             matching_index = _find_tool_result_index(
                 chat_history,
+                request_id=message.request_id,
                 tool_call_id=tool_call_id,
                 start_index=index + 1,
                 consumed_indexes=consumed_indexes,
@@ -232,6 +233,7 @@ def normalize_tool_result_order(
 def _find_tool_result_index(
     chat_history: list[LLMContextMessage],
     *,
+    request_id: str,
     tool_call_id: str,
     start_index: int,
     consumed_indexes: set[int],
@@ -244,6 +246,6 @@ def _find_tool_result_index(
         message = chat_history[index]
         if not isinstance(message, ToolResultMessage):
             continue
-        if message.tool_call_id == tool_call_id:
+        if message.request_id == request_id and message.tool_call_id == tool_call_id:
             return index
     return None

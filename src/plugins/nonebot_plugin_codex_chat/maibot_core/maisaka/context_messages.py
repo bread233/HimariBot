@@ -527,6 +527,7 @@ class LLMContextMessage(ABC):
     """Maisaka 内部用于组织 LLM 上下文的统一消息抽象。"""
 
     timestamp: datetime
+    request_id: str = ""
 
     @property
     @abstractmethod

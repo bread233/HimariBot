@@ -222,7 +222,7 @@ async def handle_tool(
             "Himari 回复生成器当前不可用。",
         )
 
-    replyer_chat_history = list(tool_ctx.runtime._chat_history)
+    replyer_chat_history = list(tool_ctx.runtime.request_history)
 
     try:
         success, reply_result = await replyer.generate_reply_with_context(
@@ -435,32 +435,38 @@ async def handle_tool(
 
     if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
         tool_ctx.append_guided_reply_to_chat_history(combined_reply_text)
-    tool_ctx.append_replyer_expression_annotation(
-        selected_expression_ids=reply_result.selected_expression_ids,
-        expression_habits=_get_selected_expression_habits(reply_result),
-    )
+    try:
+        tool_ctx.append_replyer_expression_annotation(
+            selected_expression_ids=reply_result.selected_expression_ids,
+            expression_habits=_get_selected_expression_habits(reply_result),
+        )
+    except Exception:
+        logger.exception("Himari 回复已发送，但表达记录写入失败")
     reply_metadata["sent_message_ids"] = sent_message_ids
     reply_metadata["send_results"] = send_results
     track_reply_effect = getattr(tool_ctx.runtime, "track_reply_effect", None)
     if track_reply_effect is not None:
-        await track_reply_effect(
-            tool_call_id=invocation.call_id,
-            target_message=target_message,
-            set_quote=effective_set_quote,
-            reply_text=combined_reply_text,
-            reply_segments=reply_segments,
-            planner_reasoning=latest_thought,
-            reference_info=reference_info,
-            tool_context={
-                "tool_name": invocation.tool_name,
-                "call_id": invocation.call_id,
-                "arguments": dict(invocation.arguments or {}),
-                "reasoning": latest_thought,
-            },
-            send_results=send_results,
-            reply_metadata=reply_metadata,
-            replyer_context_messages=replyer_chat_history,
-        )
+        try:
+            await track_reply_effect(
+                tool_call_id=invocation.call_id,
+                target_message=target_message,
+                set_quote=effective_set_quote,
+                reply_text=combined_reply_text,
+                reply_segments=reply_segments,
+                planner_reasoning=latest_thought,
+                reference_info=reference_info,
+                tool_context={
+                    "tool_name": invocation.tool_name,
+                    "call_id": invocation.call_id,
+                    "arguments": dict(invocation.arguments or {}),
+                    "reasoning": latest_thought,
+                },
+                send_results=send_results,
+                reply_metadata=reply_metadata,
+                replyer_context_messages=replyer_chat_history,
+            )
+        except Exception:
+            logger.exception("Himari 回复已发送，但效果记录写入失败")
     return tool_ctx.build_success_result(
         invocation.tool_name,
         f'"{bot_name}"已生成并向"{target_user_name}"发送了回复"{combined_reply_text}"',

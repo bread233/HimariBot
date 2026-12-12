@@ -58,7 +58,7 @@ def _find_context_message_by_id(tool_ctx: BuiltinToolRuntimeContext, message_id:
     if not normalized_message_id:
         return None
 
-    for history_message in reversed(tool_ctx.runtime._chat_history):
+    for history_message in reversed(tool_ctx.runtime.request_history):
         if str(getattr(history_message, "message_id", "") or "").strip() != normalized_message_id:
             continue
         if isinstance(history_message, SessionBackedMessage):
@@ -163,7 +163,6 @@ async def handle_tool(
             structured_content=structured_content,
         )
 
-    source_message = tool_ctx.runtime.find_source_message_by_id(target_message_id)
     guard_message_id = str(arguments.get("_guard_target_msg_id") or target_message_id).strip()
     guard_target = tool_ctx.runtime.find_source_message_by_id(guard_message_id)
     if guard_target is None:
@@ -191,7 +190,7 @@ async def handle_tool(
     success = await send_service.image_to_stream(
         image_base64=image_base64,
         stream_id=tool_ctx.runtime.session_id,
-        reply_message=source_message,
+        reply_message=guard_target,
         sync_to_maisaka_history=True,
         maisaka_source_kind="send_image",
     )

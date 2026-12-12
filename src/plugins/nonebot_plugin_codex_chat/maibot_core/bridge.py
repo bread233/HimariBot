@@ -417,11 +417,38 @@ def build_maibot_outbound_replies(captured_messages: list[Any]) -> list[MaibotOu
     return replies
 
 
+_reported_ingress_failures: dict[tuple[str, str, str], None] = {}
+
+
+def _ingress_key(inbound):
+    return inbound.bot_self_id, inbound.group_id or inbound.user_id, inbound.message_id
+
+
+async def _report_ingress_failure(inbound, session_id=""):
+    key = _ingress_key(inbound)
+    if inbound.platform != "onebot.v11" or (inbound.group_id and not inbound.at_bot):
+        return MaibotHandleResult(should_reply=False, reason="maibot_core_ingress_failed")
+    if key in _reported_ingress_failures:
+        return MaibotHandleResult(should_reply=False, reason="maibot_core_ingress_failure_duplicate")
+    _reported_ingress_failures[key] = None
+    if len(_reported_ingress_failures) > 4096:
+        del _reported_ingress_failures[next(iter(_reported_ingress_failures))]
+
+    from src.maisaka.direct_reply_notice import render_failure_notice
+    notice = await render_failure_notice(session_id, "这次没能接收并处理你的请求，请稍后再试。")
+    return MaibotHandleResult(
+        should_reply=True, reason="maibot_core_ingress_failed",
+        replies=[MaibotOutboundMessage(text=notice, reply_to_message_id=inbound.message_id)],
+    )
+
+
 async def handle_inbound_message(
     inbound: MaibotInboundMessage,
     receiver: Any | None = None,
 ) -> MaibotHandleResult:
     """将外部消息送入 maibot_core 入站链路。"""
+    if _ingress_key(inbound) in _reported_ingress_failures:
+        return MaibotHandleResult(should_reply=False, reason="maibot_core_ingress_failure_duplicate")
 
     from src.chat.message_receive.message import SessionMessage
     from src.common.data_models.mai_message_data_model import GroupInfo, MessageInfo, UserInfo
@@ -475,17 +502,22 @@ async def handle_inbound_message(
     session_message.is_mentioned = inbound.at_bot
     session_message.initialized = True
 
-    session = await chat_manager.get_or_create_session(
-        inbound.platform,
-        inbound.user_id,
-        inbound.group_id,
-    )
+    try:
+        session = await chat_manager.get_or_create_session(
+            inbound.platform, inbound.user_id, inbound.group_id,
+        )
+    except Exception:
+        from .common.logger import get_logger
+        get_logger("bridge").exception("解析入站消息的会话失败")
+        return await _report_ingress_failure(inbound)
     session_message.session_id = session.session_id
 
     try:
         with OutboundCapture() as capture:
-            await receiver.process_message(session_message)
+            accepted = await receiver.process_message(session_message)
 
+        if accepted is False and not capture.messages:
+            return await _report_ingress_failure(inbound, session.session_id)
         captured_count = len(capture.messages)
         replies = build_maibot_outbound_replies(capture.messages)
         result = MaibotHandleResult(

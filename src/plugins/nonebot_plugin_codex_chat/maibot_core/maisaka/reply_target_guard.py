@@ -36,6 +36,8 @@ def is_active_direct_reply_target(runtime: Any, target_message: Any) -> bool:
     """判断直接目标是否仍属于当前尚未回答的回复决策。"""
 
     message_id = str(getattr(target_message, "message_id", "") or "").strip()
+    if getattr(getattr(runtime, "current_request", None), "request_kind", None) == "Social":
+        return False
     active_ids = getattr(runtime, "_active_reply_request_ids", set())
     answered_ids = getattr(runtime, "_answered_msg_ids", set())
     return bool(
@@ -95,11 +97,26 @@ def evaluate_reply_target(
 def evaluate_runtime_target(runtime: Any, target_message: Any, max_age_seconds: float, now_epoch: float):
     """使用运行时当前消息缓存执行发送前最终校验。"""
 
+    owner = getattr(runtime, "current_request", None)
+    mid = str(getattr(target_message, "message_id", "") or "").strip()
+    if getattr(owner, "superseded", False):
+        return ReplyTargetGuardResult(False, "superseded", 0.0, is_direct_reply_target(target_message))
+    if owner is not None and owner.request_kind == "Social":
+        registry = getattr(runtime, "requests", None)
+        is_dispatched = getattr(registry, "dispatched_directly", lambda _: False)
+        if is_dispatched(mid):
+            return ReplyTargetGuardResult(False, "different_request", 0.0, is_direct_reply_target(target_message))
+        if mid not in owner.active_reply_request_ids and (
+                owner.active_reply_request_ids or is_direct_reply_target(target_message)):
+            return ReplyTargetGuardResult(False, "different_request", 0.0, is_direct_reply_target(target_message))
+    continuation = bool(owner and owner.request_kind == "Image" and owner.image_thread_id
+                        and mid == owner.source_message_id and mid in owner.active_reply_request_ids)
     return evaluate_reply_target(
         target_message,
         current_session_id=runtime.session_id,
         now_epoch=now_epoch,
-        max_age_seconds=max_age_seconds,
-        candidate_messages=runtime.message_cache,
+        # The verified reply met its deadline at receipt, before waiting for Planner.
+        max_age_seconds=float("inf") if continuation else max_age_seconds,
+        candidate_messages=() if continuation else runtime.message_cache,
         allow_expired_direct=is_active_direct_reply_target(runtime, target_message),
     )

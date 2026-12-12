@@ -44,15 +44,11 @@ from src.plugin_runtime.hook_payloads import deserialize_session_message, serial
 from src.plugin_runtime.hook_schema_utils import build_object_schema
 from src.plugin_runtime.host.hook_dispatcher import HookDispatchResult
 from src.plugin_runtime.host.hook_spec_registry import HookSpec, HookSpecRegistry
-from src.services.send_cooldown import SessionSendCooldown
+from src.services.send_cooldown import DeliveryUncertainError, _shared, delivery_is_uncertain, enter_transport, mark_uncertain
 
 logger = get_logger("send_service")
 
-_session_send_cooldown = SessionSendCooldown()
-
-
-class DeliveryUncertainError(RuntimeError):
-    """平台发送调用已完成，但无法取得可靠成功回执。"""
+_session_send_cooldown = _shared.cooldown
 
 
 def _visible_send_cooldown_seconds() -> float:
@@ -212,7 +208,6 @@ def _get_runtime_manager() -> Any:
 
 
 _HostSendInterceptor = Callable[..., Awaitable[Optional[SessionMessage] | bool]]
-_host_send_interceptor: Optional[_HostSendInterceptor] = None
 
 
 def set_host_send_interceptor(
@@ -235,9 +230,8 @@ def set_host_send_interceptor(
         Optional[_HostSendInterceptor]: 设置前的旧拦截器（如果有）。
     """
 
-    global _host_send_interceptor
-    previous = _host_send_interceptor
-    _host_send_interceptor = interceptor
+    previous = _shared.interceptor
+    _shared.interceptor = interceptor
     return previous
 
 
@@ -880,10 +874,11 @@ async def _send_via_platform_io(
         logger.info(f"[SendService] 消息 {message.message_id} 在发送前被 Hook 中止")
         return None
 
-    if _host_send_interceptor is not None:
+    interceptor = _shared.interceptor
+    if interceptor is not None:
         try:
             normalized_reply_message_id = "" if reply_message_id is None else str(reply_message_id)
-            host_synthetic = await _host_send_interceptor(
+            host_synthetic = await interceptor(
                 message,
                 normalized_reply_message_id,
                 reply_message,
@@ -891,11 +886,9 @@ async def _send_via_platform_io(
         except DeliveryUncertainError:
             raise
         except Exception as exc:
-            logger.warning(
-                f"[SendService] host_send_interceptor 执行异常: {type(exc).__name__}: {exc}，"
-                f"回退原 Platform IO 路径"
-            )
-            host_synthetic = None
+            raise DeliveryUncertainError(
+                f"Host interceptor failed session={message.session_id} message={message.message_id}"
+            ) from exc
 
         if host_synthetic is False:
             logger.info(
@@ -909,6 +902,12 @@ async def _send_via_platform_io(
                 f"[SendService] 消息 {message.message_id} 已被 host_send_interceptor 接管，"
                 f"跳过 Platform IO 真实发送"
             )
+            try:
+                if storage_message:
+                    await _store_sent_message(host_synthetic)
+                await _notify_memory_automation_on_message_sent(host_synthetic)
+            except Exception:
+                logger.exception(f"[SendService] 发送已确认但写入失败: message={host_synthetic.message_id}")
             return host_synthetic
 
     before_kwargs = before_send_result.kwargs
@@ -941,35 +940,53 @@ async def _send_via_platform_io(
             reply_message_id=reply_message_id,
             reply_message=reply_message,
         )
+    except Exception:
+        logger.exception("[SendService] Platform IO 发送准备失败")
+        return None
+    if message.platform != "onebot.v11":
+        enter_transport()
+    try:
         delivery_batch = await platform_io_manager.send_message(
             message,
             route_key,
             metadata={"show_log": False},
         )
     except Exception as exc:
-        logger.error(f"[SendService] Platform IO 发送异常: {exc}")
-        logger.debug(traceback.format_exc())
-        return None
+        raise DeliveryUncertainError(
+            f"Platform IO delivery unknown session={message.session_id} message={message.message_id}"
+        ) from exc
 
     sent = bool(delivery_batch.has_success)
-    if sent:
-        await _apply_successful_delivery_receipt(message, delivery_batch)
-        await _dispatch_adapter_callbacks(delivery_batch)
-    await _invoke_send_hook(
-        "send_service.after_send",
-        message,
-        sent=sent,
-        typing=typing,
-        set_reply=set_reply,
-        reply_message_id=reply_message_id,
-        storage_message=storage_message,
-        show_log=show_log,
-    )
+    if sent and message.platform == "onebot.v11":
+        from src.plugins.nonebot_plugin_codex_chat.onebot_reply import receipt_message_id
+
+        confirmed_id = next((
+            mid for receipt in delivery_batch.sent_receipts
+            if (mid := receipt_message_id({"message_id": receipt.external_message_id}))
+        ), "")
+        if not confirmed_id:
+            raise DeliveryUncertainError(f"OneBot platform receipt missing id: message={message.message_id}")
+        message.message_id = confirmed_id
+    try:
+        if sent:
+            if message.platform != "onebot.v11":
+                await _apply_successful_delivery_receipt(message, delivery_batch)
+            await _dispatch_adapter_callbacks(delivery_batch)
+        await _invoke_send_hook(
+            "send_service.after_send", message, sent=sent, typing=typing,
+            set_reply=set_reply, reply_message_id=reply_message_id,
+            storage_message=storage_message, show_log=show_log,
+        )
+    except Exception:
+        logger.exception(f"[SendService] 处理平台回执失败: message={message.message_id}")
 
     if delivery_batch.has_success:
-        if storage_message:
-            await _store_sent_message(message)
-        await _notify_memory_automation_on_message_sent(message)
+        try:
+            if storage_message:
+                await _store_sent_message(message)
+            await _notify_memory_automation_on_message_sent(message)
+        except Exception:
+            logger.exception(f"[SendService] 发送已确认但写入失败: message={message.message_id}")
         if show_log:
             successful_driver_ids = [receipt.driver_id or "unknown" for receipt in delivery_batch.sent_receipts]
             logger.info(
@@ -1006,29 +1023,35 @@ async def send_session_message_with_message(
         return None
 
     async def _send() -> Optional[SessionMessage]:
-        return await _send_via_platform_io(
-            message,
-            typing=typing,
-            set_reply=set_reply,
-            reply_message_id=reply_message_id,
-            reply_message=reply_message,
-            storage_message=storage_message,
-            show_log=show_log,
-        )
+        origin_id = reply_message_id or getattr(message, "reply_to", None)
+        delivery_key = (str(maisaka_source_kind), origin_id) if origin_id else None
+        if delivery_is_uncertain(session_id, delivery_key):
+            raise DeliveryUncertainError(f"Previous delivery unknown session={session_id} origin={origin_id}")
+        try:
+            sent = await _send_via_platform_io(
+                message, typing=typing, set_reply=set_reply, reply_message_id=reply_message_id,
+                reply_message=reply_message, storage_message=storage_message, show_log=show_log,
+            )
+        except DeliveryUncertainError:
+            mark_uncertain(session_id, delivery_key)
+            mark_uncertain(session_id, origin_id)
+            raise
+        if sent is not None and sync_to_maisaka_history:
+            try:
+                _sync_sent_message_to_maisaka_history(sent, source_kind=str(maisaka_source_kind or "outbound_send"))
+            except Exception:
+                logger.exception(f"[SendService] 发送已确认但同步失败: message={sent.message_id}")
+        return sent
     sent_message, remaining = await _session_send_cooldown.send(
         session_id,
         _visible_send_cooldown_seconds(),
         _send,
+        entered=False,
     )
     if remaining > 0:
         logger.info(
             f"[SendService] 会话可见消息发送冷却中: session_id={session_id} "
             f"remaining={remaining:.3f}s"
-        )
-    if sent_message is not None and sync_to_maisaka_history:
-        _sync_sent_message_to_maisaka_history(
-            sent_message,
-            source_kind=str(maisaka_source_kind or "outbound_send"),
         )
     return sent_message
 

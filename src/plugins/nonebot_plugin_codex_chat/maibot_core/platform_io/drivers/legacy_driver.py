@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.types import DeliveryReceipt, DeliveryStatus, DriverDescriptor, DriverKind, RouteKey
+from src.services.send_cooldown import DeliveryUncertainError
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -56,6 +57,7 @@ class LegacyPlatformDriver(PlatformIODriver):
             DeliveryReceipt: 规范化后的发送回执。
         """
         from src.chat.message_receive.uni_message_sender import send_prepared_message_to_platform
+        from src.outbound import has_outbound_capture
 
         show_log = False
         if isinstance(metadata, dict):
@@ -63,6 +65,8 @@ class LegacyPlatformDriver(PlatformIODriver):
 
         try:
             sent = await send_prepared_message_to_platform(message, show_log=show_log)
+        except DeliveryUncertainError:
+            raise
         except Exception as exc:
             return DeliveryReceipt(
                 internal_message_id=message.message_id,
@@ -82,6 +86,10 @@ class LegacyPlatformDriver(PlatformIODriver):
                 driver_kind=self.descriptor.kind,
                 error="旧链发送失败",
             )
+
+        if route_key.platform == "onebot.v11":
+            reason = "queued capture" if has_outbound_capture() else "legacy transport missing platform receipt"
+            raise DeliveryUncertainError(f"OneBot {reason}: message={message.message_id}")
 
         return DeliveryReceipt(
             internal_message_id=message.message_id,

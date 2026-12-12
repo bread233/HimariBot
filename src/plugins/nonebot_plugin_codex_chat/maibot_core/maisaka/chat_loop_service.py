@@ -974,6 +974,8 @@ class MaisakaChatLoopService:
         response_format: RespFormat | None = None,
         tool_definitions: Sequence[ToolDefinitionInput] | None = None,
         avoid_msg_ids: set[str] | None = None,
+        direct_anchor_id: str | None = None,
+        planner_interrupt_flag: asyncio.Event | None = None,
     ) -> ChatResponse:
         """执行一轮 Maisaka 规划器请求。
 
@@ -1075,15 +1077,16 @@ class MaisakaChatLoopService:
 
         llm_chat = self._get_llm_chat_client(request_kind)
         llm_started_at = time.perf_counter()
-        latest_at_bot = self._detect_latest_at_current_bot_msg_id(chat_history, avoid_msg_ids=avoid_msg_ids)
+        latest_at_bot = (direct_anchor_id if request_kind == "planner" else
+                         self._detect_latest_at_current_bot_msg_id(chat_history, avoid_msg_ids=avoid_msg_ids))
         generation_result = await llm_chat.generate_response_with_messages(
             message_factory=message_factory,
             options=LLMGenerationOptions(
                 tool_options=all_tools if all_tools else None,
                 response_format=response_format,
-                interrupt_flag=self._interrupt_flag,
+                interrupt_flag=planner_interrupt_flag if request_kind == "planner" else self._interrupt_flag,
             ),
-            anchor_message_id=self._extract_anchor_message_id(chat_history),
+            anchor_message_id=direct_anchor_id or self._extract_anchor_message_id(chat_history),
             latest_at_current_bot_msg_id=latest_at_bot,
         )
         llm_duration_ms = round((time.perf_counter() - llm_started_at) * 1000, 2)

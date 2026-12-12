@@ -113,16 +113,16 @@ def _trim_assistant_history_to_latest(
         if index in remove_indexes
     ]
     tool_result_by_call_id = {
-        message.tool_call_id: message
+        (message.request_id, message.tool_call_id): message
         for message in chat_history
         if isinstance(message, ToolResultMessage) and message.tool_call_id
     }
     preserved_tool_result_ids = {
-        tool_call.call_id
+        (message.request_id, tool_call.call_id)
         for message in removed_messages
         if isinstance(message, AssistantMessage)
         for tool_call in message.tool_calls
-        if tool_call.call_id in tool_result_by_call_id
+        if (message.request_id, tool_call.call_id) in tool_result_by_call_id
     }
 
     optimized_history: list[LLMContextMessage] = []
@@ -134,9 +134,10 @@ def _trim_assistant_history_to_latest(
                     tool_result_by_call_id=tool_result_by_call_id,
                 )
                 if preserved_message is not None:
+                    preserved_message.request_id = message.request_id
                     optimized_history.append(preserved_message)
             continue
-        if isinstance(message, ToolResultMessage) and message.tool_call_id in preserved_tool_result_ids:
+        if isinstance(message, ToolResultMessage) and (message.request_id, message.tool_call_id) in preserved_tool_result_ids:
             continue
         optimized_history.append(message)
 
@@ -147,7 +148,7 @@ def _trim_assistant_history_to_latest(
 def _build_trimmed_assistant_tool_user_message(
     assistant_message: AssistantMessage,
     *,
-    tool_result_by_call_id: dict[str, ToolResultMessage],
+    tool_result_by_call_id: dict[tuple[str, str], ToolResultMessage],
 ) -> SessionBackedMessage | None:
     """将被优化裁掉的 assistant 工具链折叠成普通 user 消息，避免破坏 tool 协议配对。"""
 
@@ -159,7 +160,7 @@ def _build_trimmed_assistant_tool_user_message(
         if tool_call.func_name in TRIMMED_TOOL_CALL_DROP_NAMES:
             continue
 
-        tool_result = tool_result_by_call_id.get(tool_call.call_id)
+        tool_result = tool_result_by_call_id.get((assistant_message.request_id, tool_call.call_id))
         if tool_call.func_name == "tool_search":
             tool_sections.append(_format_trimmed_tool_search_call(tool_call.args or {}, tool_result))
             continue

@@ -56,10 +56,14 @@ from .display.prompt_cli_renderer import PromptCLIVisualizer
 from .display.stage_status_board import remove_stage_status, update_stage_status
 from .history_utils import drop_leading_orphan_tool_results
 from .monitor_events import emit_message_sent, emit_session_start
-from .reasoning_engine import MaisakaReasoningEngine, _IMAGE_REQUEST_PATTERN, _IMAGE_CANCEL_PATTERN
-from .image_task_state import image_resume_claimed, load_image_task, update_image_task, user_id as image_task_user_id
+from .reasoning_engine import (
+    MaisakaReasoningEngine, _IMAGE_REQUEST_PATTERN, _IMAGE_CANCEL_PATTERN, _IMAGE_NEW_REQUEST_PATTERN,
+)
+from .image_task_state import claim_image_resume, image_resume_claimed, load_image_task, update_image_task, user_id as image_task_user_id
 from .image_threads import expire_due_threads, claim_timeout_notice, complete_timeout_notice
 from .reply_target_guard import evaluate_reply_target
+from .request_context import RequestContext, RequestRegistry
+from .request_router import Router
 from .reply_effect import ReplyEffectTracker
 from .reply_effect.image_utils import extract_visual_attachments_from_sequence
 from .reply_effect.quote_utils import extract_quote_target_ids, message_id_from_context_message
@@ -127,9 +131,9 @@ class MaisakaHeartFlowChatting:
         self._force_next_timing_continue = False
         self._force_next_timing_message_id = ""
         self._force_next_timing_reason = ""
-        self._answered_msg_ids: set[str] = set()
-        self._active_reply_request_ids: set[str] = set()
-        self._active_web_search_queries: set[str] = set()
+        self._answered_msg_ids: set[str] = set()  # Session deduplication survives request cleanup.
+        self.requests = RequestRegistry(session_id)
+        self.router = Router(self.requests, _IMAGE_REQUEST_PATTERN, self, _IMAGE_NEW_REQUEST_PATTERN)
         self._planner_interrupt_flag: Optional[asyncio.Event] = None
         self._planner_interrupt_requested = False
         self._planner_interrupt_consecutive_count = 0
@@ -214,9 +218,20 @@ class MaisakaHeartFlowChatting:
 
         return bool(global_config.debug.enable_reply_effect_tracking)
 
+    def blocks_automatic_tool(self, name: str) -> bool:
+        owner = self.current_request
+        return bool(
+            getattr(self, "router", None) is not None
+            and self.chat_stream.platform == "onebot.v11" and owner and owner.request_kind == "Social"
+            and name in {"generate_image", "ocr_image", "send_image", "web_search"}
+        )
+
     def _update_stage_status(self, stage: str, detail: str = "", *, round_text: str = "") -> None:
         """更新当前会话的阶段状态。"""
 
+        owner = self.current_request
+        if owner and self.requests.dispatched_directly(owner.source_message_id):
+            return  # The automatic conversation loop owns the shared status display.
         update_stage_status(
             session_id=self.session_id,
             session_name=self.session_name,
@@ -247,6 +262,7 @@ class MaisakaHeartFlowChatting:
     async def _scan_image_thread_timeouts(self) -> None:
         """Restore overdue clarifications and deliver at most one notice attempt."""
         from src.services import send_service
+        from .direct_reply_notice import render_failure_notice
 
         while self._running:
             try:
@@ -257,13 +273,15 @@ class MaisakaHeartFlowChatting:
                         break
                     sent = False
                     try:
+                        fallback = "绘图请求等待补充超过 5 分钟，已自动结束。需要绘图时请重新发起。"
+                        text = await render_failure_notice(self.session_id, fallback)
+                        target = self.find_source_message_by_id(notice["root"])
                         sent = bool(await send_service._send_to_target_with_message(
-                            message_sequence=MessageSequence([TextComponent(
-                                f"绘图请求（消息 {notice['root']}）等待补充信息超过5分钟，已自动结束。"
-                                "如仍需绘图，请发送新的请求。")]),
+                            message_sequence=MessageSequence([TextComponent(text)]),
                             stream_id=self.session_id,
-                            processed_plain_text="绘图澄清超时",
-                            set_reply=False,
+                            processed_plain_text=text,
+                            set_reply=target is not None,
+                            reply_message=target,
                             typing=False,
                             sync_to_maisaka_history=True,
                         ))
@@ -351,6 +369,10 @@ class MaisakaHeartFlowChatting:
 
         self._running = False
         self._message_turn_scheduled = False
+        self.requests.discard(self.message_cache)
+        self._last_processed_index = len(self.message_cache)
+        await self.router.stop_pokes()
+        await self.router.stop_direct()
         self._message_debounce_required = False
         self._image_resume_queued = False
         self._cancel_deferred_message_turn_task()
@@ -481,6 +503,54 @@ class MaisakaHeartFlowChatting:
                     f"message_id={message_id} image_hash={image.binary_hash} error={exc}"
                 )
 
+    @property
+    def current_request(self) -> RequestContext | None:
+        return self.requests.current
+
+    @property
+    def _active_reply_request_ids(self) -> set[str]:
+        request = self.current_request
+        return request.active_reply_request_ids if request else set()
+
+    @property
+    def _active_web_search_queries(self) -> set[str]:
+        request = self.current_request
+        return request.web_search_queries if request else set()
+
+    @property
+    def _image_validation_failures(self) -> set[tuple]:
+        request = self.current_request
+        return request.image_validation_failures if request else set()
+
+    @property
+    def request_history(self) -> list[LLMContextMessage]:
+        """Keep conversation messages shared without replaying another request's tools."""
+        request = self.current_request
+        if request is None:
+            return self._chat_history
+        router = getattr(self, "router", None)
+        in_flight = router.direct_sources() - {request.source_message_id} if router else set()
+        return [
+            msg for msg in self._chat_history
+            if (not getattr(msg, "request_id", "") or msg.request_id == request.request_id)
+            and str(getattr(msg, "message_id", "")) not in in_flight
+        ]
+
+    def record_delivery(self, message_id: str, *, uncertain: bool = False) -> None:
+        from src.services.send_cooldown import mark_uncertain
+
+        request = self.current_request
+        if request is None:
+            raise RuntimeError("No active request")
+        if uncertain:
+            if message_id not in self._answered_msg_ids:
+                request.uncertain_ids.add(message_id)
+                mark_uncertain(self.session_id, message_id)
+            return
+        self._answered_msg_ids.add(message_id)
+        request.confirmed_ids.add(message_id)
+        request.pending_image_failure_ids.discard(message_id)
+
     async def enqueue_proactive_task(
         self,
         *,
@@ -585,14 +655,28 @@ class MaisakaHeartFlowChatting:
         """缓存一条新消息并唤醒主循环。"""
         if self._running:
             self._ensure_background_tasks_running()
+        if self.requests.seen(str(message.message_id)) or str(message.message_id) in self._answered_msg_ids:
+            return
         received_at = time.time()
         self._last_message_received_at = received_at
         self._record_external_message_interval(message, received_at)
+        onebot = self.chat_stream.platform == "onebot.v11"
+        if onebot and not self.chat_stream.is_group_session:
+            message.is_at = True
         self._update_message_trigger_state(message)
+        if not self.router.enqueue(message, mention_required=global_config.chat.mentioned_bot_reply):
+            return
         self.message_cache.append(message)
         self._prune_processed_message_cache()
         if self._is_reply_effect_tracking_enabled():
             asyncio.create_task(self._reply_effect_tracker.observe_user_message(message))
+        if onebot and self._running and self.router.dispatch_direct(message):
+            if self._force_next_timing_message_id == message.message_id:
+                self._clear_force_next_timing_continue_state()
+            while (self._last_processed_index < len(self.message_cache)
+                   and self.requests.dispatched_directly(self.message_cache[self._last_processed_index].message_id)):
+                self._last_processed_index += 1
+            return
         if self._agent_state == self._STATE_RUNNING:
             self._message_debounce_required = True
         if self._agent_state == self._STATE_RUNNING and self._planner_interrupt_flag is not None:
@@ -751,7 +835,8 @@ class MaisakaHeartFlowChatting:
 
         seen_message_ids: set[str] = set()
         for message in pending_messages:
-            seen_message_ids.add(message.message_id)
+            if not self.requests.dispatched_directly(message.message_id):
+                seen_message_ids.add(message.message_id)
         return len(seen_message_ids)
 
     def _prune_recent_external_message_intervals(self, now: Optional[float] = None) -> None:
@@ -801,6 +886,9 @@ class MaisakaHeartFlowChatting:
         normalized_message_id = str(message_id or "").strip()
         if not normalized_message_id:
             return None
+        owner = self.current_request
+        if owner and owner.source_message_id == normalized_message_id:
+            return owner.anchor_message
 
         for history_message in reversed(self._chat_history):
             if str(getattr(history_message, "message_id", "") or "").strip() != normalized_message_id:
@@ -1029,7 +1117,12 @@ class MaisakaHeartFlowChatting:
                     exc = None
                 if exc is not None:
                     logger.error(f"{self.log_prefix} 内部循环任务异常退出: {exc}")
-            self._internal_loop_task = asyncio.create_task(self._reasoning_engine.run_loop())
+            from contextvars import Context
+            from src.plugins.nonebot_plugin_codex_chat.codex_process import run_automatic_conversation
+
+            self._internal_loop_task = Context().run(
+                asyncio.create_task, run_automatic_conversation(self._reasoning_engine.run_loop()),
+            )
             if is_restart:
                 logger.warning(f"{self.log_prefix} 已重新拉起 Himari 内部循环任务")
             else:
@@ -1060,7 +1153,7 @@ class MaisakaHeartFlowChatting:
         """运行一个复制上下文的临时子代理，并在完成后立即销毁。"""
 
         selected_history, _ = MaisakaChatLoopService.select_llm_context_messages(
-            self._chat_history,
+            self.request_history,
             request_kind=request_kind,
             max_context_size=context_message_limit,
         )
@@ -1341,7 +1434,10 @@ class MaisakaHeartFlowChatting:
         return newly_discovered_tool_names
 
     def _has_pending_messages(self) -> bool:
-        return self._last_processed_index < len(self.message_cache)
+        return any(
+            not self.requests.dispatched_directly(message.message_id)
+            for message in self.message_cache[self._last_processed_index:]
+        )
 
     def _image_resume_candidate(self) -> Optional[SessionMessage]:
         """Only a recent, verified original request can authorize autonomous recovery."""
@@ -1398,15 +1494,29 @@ class MaisakaHeartFlowChatting:
     def _schedule_image_resume(self) -> None:
         if self._running:
             self._reconcile_image_jobs()
-        if (self._running and not self._is_reply_frequency_silent() and not self._image_resume_queued
-                and self._agent_state != self._STATE_WAIT and self._image_resume_candidate()):
-            self._image_resume_queued = True
-            self._internal_turn_queue.put_nowait("image_resume")
+        if (not self._running or self._is_reply_frequency_silent() or self._image_resume_queued
+                or self._agent_state == self._STATE_WAIT):
+            return
+        router = getattr(self, "router", None)
+        if router and router.direct_sources():
+            return
+        candidate = self._image_resume_candidate()
+        if not candidate:
+            return
+        if router and self.chat_stream.platform == "onebot.v11":
+            uid = image_task_user_id(candidate)
+            mid = str(candidate.message_id)
+            if claim_image_resume(self.session_id, uid, mid):
+                router.submit_direct(RequestContext(self.session_id, mid, uid, "Image", candidate, candidate,
+                                                    active_reply_request_ids={mid}))
+            return
+        self._image_resume_queued = True
+        self._internal_turn_queue.put_nowait("image_resume")
 
     def _schedule_message_turn(self) -> None:
         """为当前待处理消息安排一次内部 turn。"""
         if self._agent_state == self._STATE_WAIT:
-            if not self._is_reply_frequency_silent():
+            if not self.requests.pending and not self._is_reply_frequency_silent():
                 return
             self._enter_stop_state()
 
@@ -1423,7 +1533,7 @@ class MaisakaHeartFlowChatting:
             self._internal_turn_queue.put_nowait("message")
             return
 
-        if self._has_forced_timing_trigger():
+        if self.requests.pending or self._has_forced_timing_trigger():
             self._cancel_deferred_message_turn_task()
             self._message_turn_scheduled = True
             self._internal_turn_queue.put_nowait("message")
@@ -1455,6 +1565,7 @@ class MaisakaHeartFlowChatting:
         """从消息缓存中收集一批尚未处理的消息。"""
         start_index = self._last_processed_index
         pending_messages = self.message_cache[start_index:]
+        pending_messages = pending_messages[:Router.batch_size(pending_messages, self.requests.pending)]
         if not pending_messages:
             return []
 
@@ -1462,12 +1573,12 @@ class MaisakaHeartFlowChatting:
         seen_message_ids: set[str] = set()
         for message in pending_messages:
             message_id = message.message_id
-            if message_id in seen_message_ids:
+            if message_id in seen_message_ids or self.requests.dispatched_directly(message_id):
                 continue
             seen_message_ids.add(message_id)
             unique_messages.append(message)
 
-        self._last_processed_index = len(self.message_cache)
+        self._last_processed_index += len(pending_messages)
         # logger.info(
             # f"{self.log_prefix} 已从消息缓存区[{start_index}:{self._last_processed_index}] "
             # f"收集 {len(unique_messages)} 条新消息"
@@ -1483,7 +1594,7 @@ class MaisakaHeartFlowChatting:
             self._message_debounce_required = False
             return
 
-        while self._running:
+        while self._running and not self.requests.pending:
             elapsed = time.time() - self._last_message_received_at
             remaining = self._message_debounce_seconds - elapsed
             if remaining <= 0:

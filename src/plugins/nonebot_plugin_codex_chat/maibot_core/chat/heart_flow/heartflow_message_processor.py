@@ -34,6 +34,7 @@ class HeartFCMessageReceiver:
         Args:
             message: SessionMessage对象，包含原始消息数据和相关信息
         """
+        accepted = False
         try:
             # 通知消息不处理
             if message.is_notify:
@@ -60,8 +61,10 @@ class HeartFCMessageReceiver:
             try:
                 chat = await heartflow_manager.get_or_create_heartflow_chat(message.session_id)
                 await chat.register_message(message)
+                accepted = True
             except Exception as e:
                 logger.error(f"出现错误: {e}")
+                return False
 
             # 3. 日志记录
             mes_name = group_info.group_name if group_info else "私聊"
@@ -94,3 +97,4 @@ class HeartFCMessageReceiver:
         except Exception as e:
             logger.error(f"消息处理失败: {e}")
             print(traceback.format_exc())
+        return accepted

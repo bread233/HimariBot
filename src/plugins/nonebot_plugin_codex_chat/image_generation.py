@@ -24,6 +24,7 @@ from src.plugins.nonebot_plugin_codex_chat.maibot_core.maisaka.image_threads imp
     thread_for_job as image_thread_for_job, job_can_run as image_thread_job_can_run,
 )
 from src.services import send_service
+from .codex_process import run_codex_process
 
 logger = get_logger("maisaka_image_generation")
 _TASKS: set[asyncio.Task] = set()
@@ -58,6 +59,11 @@ def _image_request_prompt(prompt: str) -> str:
 
 
 async def _run(*args: str, timeout: float = 300, input_text: str | None = None) -> tuple[int, str, str]:
+    if args[:3] == ("docker", "exec", "-i") and args[4:5] == ("codex",):
+        code, stdout, stderr = await run_codex_process(
+            *args, timeout=timeout, input_text=input_text, drawing=True,
+        )
+        return code, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
     proc = await asyncio.create_subprocess_exec(
         *args, stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -214,6 +220,35 @@ async def _resolve_image_path(output: str, container: str) -> str:
         return paths[0]
 
 
+async def _notify_failed_image(job_id, session_id, uid, target_message, quote, fallback):
+    from src.maisaka.direct_reply_notice import render_failure_notice
+    from src.services.send_cooldown import delivery_is_uncertain
+
+    def can_notify():
+        return (load_image_job(job_id) is not None
+                and not image_task_cancelled(session_id, uid, job_id)
+                and not delivery_is_uncertain(session_id, str(target_message.message_id)))
+
+    if not can_notify():
+        return
+    notice = await render_failure_notice(session_id, fallback)
+    if not can_notify():
+        return
+    try:
+        await send_service._send_to_target_with_message(
+            message_sequence=MessageSequence([TextComponent(notice)]),
+            stream_id=session_id,
+            processed_plain_text=notice,
+            set_reply=quote,
+            reply_message=target_message if quote else None,
+            typing=False,
+            sync_to_maisaka_history=True,
+            maisaka_source_kind="generated_image_error",
+        )
+    except Exception:
+        logger.exception(f"generate_image job={job_id} failed to notify user")
+
+
 async def _generate_and_send(
     job_id: str, prompt: str, caption: str, session_id: str, target_message: object, quote: bool,
     reference_image_url: str = "", reference_image_bytes: bytes | None = None,
@@ -222,6 +257,7 @@ async def _generate_and_send(
     container = os.getenv("CODEX_CHAT_DOCKER_CONTAINER", "codexcli")
     reference_path = ""
     uid = image_task_user_id(target_message)
+    delivery_confirmed = False
     try:
         async with _LIMIT:
             if (image_task_cancelled(session_id, uid, job_id)
@@ -305,6 +341,7 @@ async def _generate_and_send(
                 sync_to_maisaka_history=True,
                 maisaka_source_kind="generated_image",
             )
+            delivery_confirmed = sent is not None
             metadata = {
                 "job_id": job_id, "prompt": prompt, "caption": caption,
                 "reference_used": bool(reference_path),
@@ -319,7 +356,13 @@ async def _generate_and_send(
                 (job_dir / "metadata.json").write_text,
                 json.dumps(metadata, ensure_ascii=False, indent=2), "utf-8",
             )
+        if not delivery_confirmed:
+            await _notify_failed_image(job_id, session_id, uid, target_message, quote,
+                                       "图已生成，但这次没能发到 QQ，请稍后再试。")
     except Exception as exc:
+        if delivery_confirmed:
+            logger.exception(f"generate_image job={job_id} delivery_confirmed_accounting_failed")
+            return
         advance_image_thread_job(job_id, "delivery_uncertain" if (job_dir / "send_started.json").exists() else "failed")
         update_image_task(
             session_id, uid, "delivery_uncertain" if (job_dir / "send_started.json").exists() else "failed",
@@ -340,22 +383,9 @@ async def _generate_and_send(
             # 发送阶段可能已经成功但回执/元数据失败，不再补发失败消息。
             if (job_dir / "send_started.json").exists():
                 return
-            current_task = load_image_job(job_id)
-            if (not current_task or current_task.get("job_id") != job_id
-                    or image_task_cancelled(session_id, uid, job_id)):
-                return
-            notice = ("这次画图被图像生成服务的安全审核拦截了。" if "moderation_blocked" in str(exc)
-                      else "这次画图没成功，稍后再试试吧。")
-            await send_service._send_to_target_with_message(
-                message_sequence=MessageSequence([TextComponent(notice)]),
-                stream_id=session_id,
-                processed_plain_text=notice,
-                set_reply=quote,
-                reply_message=target_message if quote else None,
-                typing=False,
-                sync_to_maisaka_history=True,
-                maisaka_source_kind="generated_image_error",
-            )
+            fallback = ("这次画图被图像生成服务的安全审核拦截了。" if "moderation_blocked" in str(exc)
+                        else "这次画图没成功，稍后再试试吧。")
+            await _notify_failed_image(job_id, session_id, uid, target_message, quote, fallback)
         except Exception:
             logger.exception(f"generate_image job={job_id} failed to notify user")
 
@@ -518,13 +548,18 @@ def submit_image_job(prompt: str, caption: str, session_id: str, target_message:
             raise RuntimeError("生图队列已满，请稍后再试")
         # Persist the job binding before scheduling its coroutine. No await occurs
         # between registration and create_task, so the worker cannot overtake it.
-        thread = image_thread_for_message(session_id, source_id)
-        registered = (bind_image_thread_job(thread["id"], job_id) if thread else
-                      update_image_task(
-                          session_id, image_task_user_id(target_message), "queued",
-                          job_id=job_id, submitted_msg_id=source_id,
-                          expected_original_msg_id=source_id,
-                      ))
+        import sqlite3
+        try:
+            thread = image_thread_for_message(session_id, source_id)
+            registered = (bind_image_thread_job(thread["id"], job_id, source_id) if thread else
+                          update_image_task(
+                              session_id, image_task_user_id(target_message), "queued",
+                              job_id=job_id, submitted_msg_id=source_id,
+                              expected_original_msg_id=source_id,
+                          ))
+        except (OSError, sqlite3.Error) as exc:
+            (claim / "job.json").unlink(missing_ok=True)
+            raise RuntimeError("无法核实绘图归属，任务未提交") from exc
         if registered is None:
             (claim / "job.json").unlink()
             claim.rmdir()
