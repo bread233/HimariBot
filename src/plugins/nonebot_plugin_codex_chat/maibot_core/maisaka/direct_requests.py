@@ -222,6 +222,7 @@ async def _notify_failure(runtime, request, failure):
             stream_id=runtime.session_id, processed_plain_text=notice,
             set_reply=True, reply_message=request.anchor_message, typing=False,
             sync_to_maisaka_history=True, maisaka_source_kind="direct_reply_failure_notice",
+            queue_guard=can_notify,
         )
         if sent is not None:
             request.failure_notified = True

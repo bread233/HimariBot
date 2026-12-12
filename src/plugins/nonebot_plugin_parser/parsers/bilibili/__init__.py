@@ -120,14 +120,21 @@ class BilibiliParser(BaseParser):
         # 处理分 p
         page_info = video_info.extract_info_with_page(page_num)
 
-        # 获取 AI 总结
+        # AI 总结是可选内容，接口失败时仍返回视频卡片。
+        ai_summary = ""
         if self._credential:
-            cid = await video.get_cid(page_info.index)
-            ai_conclusion = await video.get_ai_conclusion(cid)
-            ai_conclusion = convert(ai_conclusion, AIConclusion)
-            ai_summary = ai_conclusion.summary
+            try:
+                async with asyncio.timeout(5):
+                    cid = await video.get_cid(page_info.index)
+                    conclusion = await video.get_ai_conclusion(cid)
+                    ai_summary = convert(conclusion, AIConclusion).summary or ""
+            except Exception as exc:
+                logger.warning(
+                    f"B站 AI 总结不可用，返回基础卡片 bvid={video_info.bvid} "
+                    f"error={type(exc).__name__} code={getattr(exc, 'code', '')}"
+                )
         else:
-            ai_summary: str = "哔哩哔哩 cookie 未配置或失效, 无法使用 AI 总结"
+            ai_summary = "哔哩哔哩 cookie 未配置或失效, 无法使用 AI 总结"
 
         url = f"https://bilibili.com/{video_info.bvid}"
         url += f"?p={page_info.index + 1}" if page_info.index > 0 else ""
@@ -146,7 +153,7 @@ class BilibiliParser(BaseParser):
             text=video_info.desc,
             author=author,
             contents=[video_content],
-            extra={"info": ai_summary},
+            extra={"info": ai_summary} if ai_summary else {},
         )
 
     async def parse_dynamic_or_opus(self, dynamic_id: int):

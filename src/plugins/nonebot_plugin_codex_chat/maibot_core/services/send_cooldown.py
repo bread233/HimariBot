@@ -116,18 +116,23 @@ class SessionSendCooldown:
         sender: Callable[[], Awaitable[Optional[T]]],
         *,
         entered: bool = True,
+        wait_for_cooldown: bool = False,
     ) -> tuple[Optional[T], float]:
         send_lock = self._locks.get(session_id)
         if send_lock is None:
             send_lock = self._locks.setdefault(session_id, _SendGate())
-        async with send_lock:
-            remaining = self.remaining(session_id, cooldown_seconds)
-            if remaining > 0:
-                return None, remaining
-            result = await protect_send(sender, entered=entered)
-            if result is not None:
-                self._last_successful_send_at[session_id] = time.monotonic()
-            return result, 0.0
+        while True:
+            async with send_lock:
+                remaining = self.remaining(session_id, cooldown_seconds)
+                if remaining <= 0:
+                    result = await protect_send(sender, entered=entered)
+                    if result is not None:
+                        self._last_successful_send_at[session_id] = time.monotonic()
+                    return result, 0.0
+                if not wait_for_cooldown:
+                    return None, remaining
+
+            await asyncio.sleep(remaining)
 
 
 # Source aliases can execute this module independently.

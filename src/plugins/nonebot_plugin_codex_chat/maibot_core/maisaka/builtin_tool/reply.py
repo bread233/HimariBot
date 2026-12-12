@@ -263,11 +263,9 @@ async def handle_tool(
     reply_sequences = await tool_ctx.post_process_reply_message_sequences_async(reply_text)
     reply_segments = [build_visible_text_from_sequence(sequence) for sequence in reply_sequences]
     combined_reply_text = "".join(reply_segments)
+    target_max_age = float(config_module.global_config.chat.reply_target_max_age_seconds)
     target_guard = evaluate_runtime_target(
-        tool_ctx.runtime,
-        target_message,
-        float(config_module.global_config.chat.reply_target_max_age_seconds),
-        time.time(),
+        tool_ctx.runtime, target_message, target_max_age, time.time(),
     )
     if not target_guard.allowed:
         return tool_ctx.build_failure_result(
@@ -275,6 +273,15 @@ async def handle_tool(
             f"发送目标已失效：{target_guard.reason}",
             metadata={**reply_metadata, "pause_execution": True},
         )
+    owner = getattr(tool_ctx.runtime, "current_request", None)
+    queue_options = {}
+    if (
+        tool_ctx.runtime.chat_stream.platform == HOST_PLATFORM_ONEBOT_V11
+        and getattr(owner, "request_kind", None) in {"Direct", "Image"}
+    ):
+        queue_options["queue_guard"] = lambda: evaluate_runtime_target(
+            tool_ctx.runtime, target_message, target_max_age, time.time(),
+        ).allowed
     mood_reservation = None
     reservation_scope = None
     if mood_expression and tool_ctx.runtime.chat_stream.platform == HOST_PLATFORM_ONEBOT_V11:
@@ -326,6 +333,7 @@ async def handle_tool(
                 typing=False,
                 sync_to_maisaka_history=True,
                 maisaka_source_kind="guided_reply",
+                **queue_options,
             )
             sent = sent_message is not None
             if not sent:
@@ -363,6 +371,7 @@ async def handle_tool(
                 typing=False,
                 sync_to_maisaka_history=True,
                 maisaka_source_kind="guided_reply",
+                **queue_options,
             )
             sent = sent_message is not None
             sent_message_id = str(getattr(sent_message, "message_id", "") or "").strip() if sent else ""
