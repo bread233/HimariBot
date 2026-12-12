@@ -122,8 +122,22 @@ with (root / "lock").open("ab") as lock:
     # Adopt orphaned grandchildren, including helpers that create a new session.
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
-    children = Path(f"/proc/self/task/{os.getpid()}/children")
-    children.read_text()
+    proc = Path("/proc")
+    own_pid = str(os.getpid()).encode()
+    (proc / "self" / "stat").read_bytes()
+
+    def child_pids():
+        # Synology kernels may omit /proc/<tid>/children. Read PPID instead.
+        for entry in proc.iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                fields = (entry / "stat").read_bytes().rsplit(b")", 1)[-1].split(None, 2)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if len(fields) >= 2 and fields[1] == own_pid:
+                yield int(entry.name)
+
     deadline = time.monotonic() + float(args.pop(0))
     started.touch()
     try:
@@ -147,16 +161,16 @@ with (root / "lock").open("ab") as lock:
             pass
         reap_deadline = time.monotonic() + 5
         while True:
-            for pid in children.read_text().split():
-                try:
-                    os.kill(int(pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             try:
                 while os.waitpid(-1, os.WNOHANG)[0]:
                     pass
             except ChildProcessError:
                 break
+            for pid in child_pids():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             if time.monotonic() >= reap_deadline:
                 raise RuntimeError("Codex descendants could not be reaped")
             time.sleep(0.05)
