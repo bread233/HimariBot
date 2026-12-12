@@ -247,6 +247,8 @@ async def send_emoji_for_maisaka(
                 maisaka_source_kind="guided_reply",
             )
             sent = sent_message is not None
+    except send_service.DeliveryUncertainError:
+        raise
     except Exception as exc:
         return MaisakaEmojiSendResult(
             success=False,
@@ -269,7 +271,10 @@ async def send_emoji_for_maisaka(
             matched_emotion=matched_emotion,
         )
 
-    emoji_manager.update_emoji_usage(selected_emoji)
+    try:
+        emoji_manager.update_emoji_usage(selected_emoji)
+    except Exception:
+        logger.exception("Himari 表情已发送，但使用记录更新失败")
     success_message = (
         f"已发送表情包：{description}（情绪：{', '.join(emotions)}）"
         if emotions

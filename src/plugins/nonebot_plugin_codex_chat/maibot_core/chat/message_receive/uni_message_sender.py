@@ -223,6 +223,11 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
         try:
             message_base = await message.to_maim_message()
             send_result = await get_global_api().send_message(message_base)
+            if platform == "onebot.v11":
+                from src.services.send_cooldown import DeliveryUncertainError
+
+                if not send_result:
+                    raise DeliveryUncertainError(f"OneBot legacy transport did not confirm message={message.message_id}")
             if send_result:
                 if show_log:
                     logger.info(f"已将消息  '{message_preview}'  发往平台'{message.platform}'")
@@ -236,6 +241,10 @@ async def _send_message(message: SessionMessage, show_log: bool = True) -> bool:
                 return fallback_result
 
         except Exception as legacy_e:
+            if platform == "onebot.v11":
+                from src.services.send_cooldown import DeliveryUncertainError
+
+                raise DeliveryUncertainError(f"OneBot legacy transport failed message={message.message_id}") from legacy_e
             # Legacy API 抛出异常，尝试 Fallback
             # 如果 Fallback 也失败，将重新抛出 legacy_e
             return await send_with_new_api(legacy_exception=legacy_e)

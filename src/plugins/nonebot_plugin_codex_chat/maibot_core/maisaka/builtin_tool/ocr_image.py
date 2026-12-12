@@ -178,7 +178,7 @@ async def _find_latest_image(
     tool_ctx: BuiltinToolRuntimeContext,
     media_index: int = 0,
 ) -> tuple[Optional[bytes], str]:
-    for history_message in reversed(tool_ctx.runtime._chat_history):
+    for history_message in reversed(tool_ctx.runtime.request_history):
         if not isinstance(history_message, SessionBackedMessage):
             continue
         images = _collect_images_from_sequence(getattr(history_message, "raw_message", None))

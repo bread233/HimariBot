@@ -20,6 +20,9 @@ def validate_image_request_authorization(runtime: Any, target: Any, *, thread: A
     if getattr(getattr(runtime, "chat_stream", None), "platform", "") != "onebot.v11":
         return False
 
+    if not getattr(runtime.chat_stream, "is_group_session", True):
+        return True
+
     info = getattr(target, "message_info", None)
     config = getattr(info, "additional_config", None) or {}
     self_id = str(config.get("bot_self_id") or getattr(target, "bot_self_id", "") or "").strip()

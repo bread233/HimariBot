@@ -16,21 +16,23 @@ from .maibot_core.codex_llm_adapter import generate_text
 from .maibot_core.config.config import global_config
 from .maibot_core.time_utils import normalize_unix_timestamp
 from .maibot_core.bootstrap import bootstrap_src_alias
-from .onebot_reply import (
-    build_onebot_message,
-    call_onebot_send,
-    resolve_reply_message_id,
-    send_captured_reply,
-    validate_reply_route,
-)
 
 bootstrap_src_alias()
+
+from .onebot_reply import (
+    build_onebot_message,
+    receipt_message_id,
+    resolve_reply_message_id,
+    send_captured_reply,
+    send_onebot_message,
+    validate_reply_route,
+)
 
 from .affinity_query_helper import build_affinity_query_reply, is_affinity_query
 from .mood_state import get_mood_label
 from .mood_events import note_bot_spoke, note_group_activity, note_targeted_mood
 from .affinity_evaluator import evaluate_affinity_event
-from src.utils.recall_state import send_origin_id, was_recalled
+from src.services.send_cooldown import DeliveryUncertainError
 from src.emoji_system.emoji_manager import emoji_manager
 from src.prompt.prompt_manager import prompt_manager
 
@@ -375,6 +377,11 @@ async def _codex_chat_host_send_interceptor(
 
     # 1. 查 inbound route
     route = _lookup_inbound_route(message, reply_message_id, reply_message)
+    if route is not None and message_group_id and (
+        not route.get("is_group") or str(route.get("target_id")) != message_group_id
+    ):
+        logger.warning(f"codex_chat_host_send_route_mismatch target_group={message_group_id}")
+        return False
     if route is not None:
         is_group = bool(route.get("is_group"))
         target_id = str(route.get("target_id", "") or "").strip()
@@ -474,44 +481,26 @@ async def _codex_chat_host_send_interceptor(
     )
 
     try:
-        token = send_origin_id.set(requested_reply_message_id or None)
-        api_response = await call_onebot_send(
+        api_response = await send_onebot_message(
             bot,
             is_group=is_group,
             target_id=target_id,
             message=onebot_msg,
+            origin_id=validated_reply_message_id or (
+                requested_reply_message_id if resolved_via == "route" else ""
+            ),
+            on_delivered=lambda mid: _account_group_delivery(target_id, mid) if is_group else None,
         )
-    except Exception as exc:
+    except DeliveryUncertainError as exc:
         logger.error(
             f"codex_chat_host_send_failed message_id={message_id} "
             f"target_id={target_id} is_group={is_group} "
             f"error={type(exc).__name__}: {exc}\n{traceback.format_exc()}"
         )
-        from src.services.send_service import DeliveryUncertainError
         raise DeliveryUncertainError("OneBot send result unknown after API exception") from exc
-    finally:
-        send_origin_id.reset(token)
-
-    onebot_message_id = ""
-    if isinstance(api_response, dict):
-        onebot_message_id = str(api_response.get("message_id", "") or "").strip()
-    if not onebot_message_id:
-        logger.warning(
-            f"codex_chat_host_send_no_message_id message_id={message_id} "
-            f"target_id={target_id} is_group={is_group} response={api_response!r}"
-        )
-        from src.services.send_service import DeliveryUncertainError
-
-        raise DeliveryUncertainError(
-            f"OneBot API 已返回但缺少 message_id: target_id={target_id} is_group={is_group}"
-        )
-
-    if is_group and requested_reply_message_id and was_recalled(bot_self_id, target_id, requested_reply_message_id):
-        try:
-            await bot.delete_msg(message_id=int(onebot_message_id))
-            logger.info(f"codex_chat_late_reply_recalled message_id={onebot_message_id} origin={requested_reply_message_id}")
-        except Exception:
-            logger.exception(f"codex_chat_late_reply_recall_failed message_id={onebot_message_id}")
+    if api_response is None:
+        return False
+    onebot_message_id = receipt_message_id(api_response)
 
     synthetic_message: Any
     try:
@@ -532,18 +521,7 @@ async def _codex_chat_host_send_interceptor(
 
 
 def _register_host_send_interceptor() -> None:
-    """向 maibot_core 注册宿主层出站拦截器。
-
-    由于 ``bootstrap_src_alias`` 会把 ``maibot_core`` 树作为虚拟 ``src`` 包
-    重新挂载，运行时存在两个不同的 ``send_service`` 模块对象：
-
-    * ``nonebot_plugin_codex_chat.maibot_core.services.send_service``（宿主侧导入路径）
-    * ``src.services.send_service``（Maibot 内部 ``from src...`` 路径）
-
-    ``_host_send_interceptor`` 是模块级全局变量，两个模块对象各自持有
-    一份，互不可见。本函数在两个模块对象上分别注册拦截器，并在日志中
-    标注 ``module=``，以便在生产环境确认哪条路径生效。
-    """
+    """向共享发送状态注册宿主层拦截器。"""
 
     try:
         from .maibot_core.services import send_service as _pkg_send_service
@@ -553,48 +531,33 @@ def _register_host_send_interceptor() -> None:
         )
         return
 
-    try:
-        from .maibot_core.bootstrap import bootstrap_src_alias
-        bootstrap_src_alias()
-    except Exception as exc:
-        logger.warning(
-            f"codex_chat_host_send_interceptor_bootstrap_failed error={type(exc).__name__}: {exc}"
-        )
-
-    _src_send_service = None
-    try:
-        import src.services.send_service as _src_send_service
-    except Exception:
-        _src_send_service = None
-
-    modules_to_register = [
-        (
-            "nonebot_plugin_codex_chat.maibot_core.services.send_service",
-            _pkg_send_service,
-        )
-    ]
-    if _src_send_service is not None and _src_send_service is not _pkg_send_service:
-        modules_to_register.append(("src.services.send_service", _src_send_service))
-    elif _src_send_service is not None and _src_send_service is _pkg_send_service:
-        logger.debug(
-            "codex_chat_host_send_interceptor_pkg_src_same_module skip_dual"
-        )
-
-    for module_name, module in modules_to_register:
-        try:
-            previous = module.set_host_send_interceptor(_codex_chat_host_send_interceptor)
-            logger.info(
-                f"codex_chat_host_send_interceptor_registered module={module_name} "
-                f"previous={previous is not None}"
-            )
-        except Exception as exc:
-            logger.warning(
-                f"codex_chat_host_send_interceptor_register_failed "
-                f"module={module_name} error={type(exc).__name__}: {exc}"
-            )
+    previous = _pkg_send_service.set_host_send_interceptor(_codex_chat_host_send_interceptor)
+    logger.info(f"codex_chat_host_send_interceptor_registered shared=True previous={previous is not None}")
 
 
 _register_host_send_interceptor()
+
+
+def _account_group_delivery(group_id, message_id, reservation=None):
+    note_bot_spoke(str(group_id), message_id)
+    from .maibot_core.outbound import get_mood_reservation
+    from .proactive_mood import confirm_delivered
+
+    reservation = reservation or get_mood_reservation()
+    if reservation and confirm_delivered(str(group_id), reservation):
+        logger.info(f"proactive_mood_delivered group_id={group_id}")
+
+
+async def _account_captured_delivery(reply, is_group, target_id, message_id):
+    if is_group:
+        _account_group_delivery(target_id, message_id, reply.mood_reservation)
+    raw = reply.raw
+    if raw is not None and getattr(raw, "session_id", None):
+        from src.services.send_service import _store_sent_message, _sync_sent_message_to_maisaka_history
+
+        raw.message_id = message_id
+        _sync_sent_message_to_maisaka_history(raw, source_kind="outbound_send")
+        await _store_sent_message(raw)
 
 
 @_codex_poke.handle()
@@ -606,9 +569,10 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
     if plugin_config.allowed_groups_list and int(event.group_id) not in plugin_config.allowed_groups_list:
         return
     group_id, user_id = int(event.group_id), int(event.user_id)
-    from .poke_service import poke_member, recently_poked
+    from .poke_service import recently_poked
+    from src.chat.heart_flow.heartflow_manager import heartflow_manager
+    from src.chat.message_receive.chat_manager import chat_manager
     import random
-    import json
     if str(user_id) == str(bot.self_id) or recently_poked(group_id, user_id):
         return
     allow_poke = random.random() < plugin_config.codex_chat_poke_probability
@@ -617,6 +581,21 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
     if now < _poke_cooldowns.get(cooldown_key, 0):
         return
     _poke_cooldowns[cooldown_key] = now + 30  # 在首次 await 前占位，避免并发重复触发
+    try:
+        session = await chat_manager.get_or_create_session("onebot.v11", str(user_id), str(group_id))
+        runtime = await heartflow_manager.get_or_create_heartflow_chat(session.session_id)
+        await runtime.router.poke(event, _run_poke, bot=bot, allow_poke=allow_poke)
+    except Exception:
+        logger.exception(f"codex_chat_poke_failed group_id={group_id} user_id={user_id}")
+
+
+async def _run_poke(request, *, bot, allow_poke):
+    import json
+    from .poke_service import poke_member
+    from src.maisaka.request_context import RequestState
+
+    group_id, user_id = int(request.anchor_message.group_id), int(request.user_id)
+    cooldown_key = (group_id, user_id)
     # 只对戳当前机器人且通过冷却的事件，复用既有情绪与好感度系统。
     task = asyncio.create_task(
         evaluate_affinity_event(str(user_id), str(group_id), "QQ戳一戳", addressed=True)
@@ -629,11 +608,11 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
         if not nickname:
             logger.info(f"codex_chat_poke_skip reason=no_nickname group_id={group_id} user_id={user_id}")
             # 保留入站冷却，避免连续触发 LLM。
-            return
+            return RequestState.FAILED
     except Exception as exc:
         logger.warning(f"codex_chat_poke_skip reason=member_lookup_failed error={type(exc).__name__}: {exc}")
         # 保留入站冷却，避免连续触发 LLM。
-        return
+        return RequestState.FAILED
 
     identity = f"你的名字是{global_config.bot.nickname}。\n{global_config.personality.personality}"
     aliases = global_config.bot.alias_names
@@ -657,34 +636,50 @@ async def _handle_poke(event: PokeNotifyEvent, bot: Bot):
     try:
         result = await generate_text(prompt, system_prompt=system_prompt, request_type="poke_reply")
         if not result.ok:
-            return
+            return RequestState.FAILED
         decision = json.loads(result.text)
         if not isinstance(decision, dict) or not isinstance(decision.get("reply"), str) or type(decision.get("poke")) is not bool:
-            return
+            return RequestState.FAILED
+        poke_failed = False
         if allow_poke and decision["poke"]:
             try:
                 sent_poke = await poke_member(bot, group_id, user_id)
+                poke_failed = not sent_poke
                 logger.info(f"codex_chat_poke_back group_id={group_id} user_id={user_id} sent={sent_poke}")
             except Exception as exc:
+                poke_failed = True
                 logger.warning(f"codex_chat_poke_back_failed error={type(exc).__name__}: {exc}")
         if not (reply := decision["reply"].strip()):
             logger.info(f"codex_chat_poke_skip reason=empty_generation group_id={group_id} user_id={user_id}")
             # 保留入站冷却，避免连续触发 LLM。
-            return
+            return RequestState.FAILED if poke_failed else RequestState.COMPLETED
         if invalid_output_reason(reply):
             logger.warning(f"codex_chat_poke_skip reason=invalid_model_output group_id={group_id} user_id={user_id}")
-            return
+            return RequestState.FAILED
         reply = reply.strip(' \n\r\t\"“”').strip()
         if not reply:
             # 保留入站冷却，避免连续触发 LLM。
-            return
-        await bot.send_group_msg(group_id=group_id, message=MessageSegment.at(user_id) + MessageSegment.text(f" {reply}"))
-        recent.append(reply)
-        del recent[:-5]
-        logger.info(f"codex_chat_poke_sent group_id={group_id} user_id={user_id} chars={len(reply)}")
+            return RequestState.FAILED
+        def delivered(message_id):
+            request.confirmed_ids.add(request.source_message_id)
+            recent.append(reply)
+            del recent[:-5]
+            _account_group_delivery(group_id, message_id)
+            logger.info(f"codex_chat_poke_sent group_id={group_id} user_id={user_id} chars={len(reply)}")
+
+        receipt = await send_onebot_message(
+            bot, is_group=True, target_id=str(group_id),
+            message=MessageSegment.at(user_id) + MessageSegment.text(f" {reply}"),
+            on_delivered=delivered,
+        )
+        return RequestState.COMPLETED if receipt else RequestState.FAILED
+    except DeliveryUncertainError:
+        request.uncertain_ids.add(request.source_message_id)
+        logger.warning(f"codex_chat_poke_delivery_unknown group_id={group_id} user_id={user_id}")
+        return RequestState.DELIVERY_UNKNOWN
     except Exception as exc:
         logger.warning(f"codex_chat_poke_skip reason=generate_or_send_failed error={type(exc).__name__}: {exc}")
-        # 保留入站冷却，避免连续触发 LLM。
+        return RequestState.FAILED
 
 
 @_codex_chat.handle()
@@ -730,10 +725,18 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
                 reply = build_affinity_query_reply(
                     str(event.user_id), nickname, get_mood_label
                 )
-                await bot.send(event=event, message=reply)
             except Exception as exc:
                 logger.exception(f"codex_chat_affinity_query_failed error={exc}")
-                await bot.send(event=event, message="好感度暂时无法查询，请稍后再试。")
+                reply = "好感度暂时无法查询，请稍后再试。"
+            try:
+                await send_onebot_message(
+                    bot, is_group=True, target_id=str(event.group_id), message=reply,
+                    origin_id=str(event.message_id),
+                    transport=lambda: bot.send(event=event, message=reply),
+                    on_delivered=lambda mid: _account_group_delivery(event.group_id, mid),
+                )
+            except DeliveryUncertainError:
+                logger.exception("codex_chat_affinity_delivery_uncertain")
             return
 
     _remember_target(event, bot)
@@ -825,8 +828,12 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
     if not result.should_reply or not result.replies:
         return
 
+    await _deliver_captured_replies(event, bot, result.replies)
+
+
+async def _deliver_captured_replies(event, bot, replies):
     sent_count = 0
-    for index, reply in enumerate(result.replies):
+    for index, reply in enumerate(replies):
         if not reply.text or not str(reply.text).strip():
             logger.debug(f"codex_chat_send_from_maibot skip_empty index={index}")
             continue
@@ -836,7 +843,7 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
                 getattr(event, "group_id" if is_group else "user_id", "") or ""
             ).strip()
             requested_reply_message_id = str(reply.reply_to_message_id or "").strip()
-            _, validated_reply_message_id, downgrade_reason, onebot_message = await send_captured_reply(
+            response, validated_reply_message_id, downgrade_reason, onebot_message = await send_captured_reply(
                 bot,
                 reply,
                 _inbound_route_by_message_id,
@@ -844,6 +851,7 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
                 target_id=target_id,
                 bot_self_id=str(getattr(bot, "self_id", "") or "").strip(),
                 ttl_seconds=_INBOUND_ROUTE_TTL_SECONDS,
+                on_delivered=lambda mid: _account_captured_delivery(reply, is_group, target_id, mid),
             )
             if requested_reply_message_id and downgrade_reason:
                 logger.warning(
@@ -856,25 +864,23 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
                     from .proactive_mood import release_expression
                     release_expression(reply.mood_reservation)
                 continue
+            if not receipt_message_id(response):
+                raise DeliveryUncertainError("Captured reply missing confirmed receipt")
             sent_count += 1
-            if is_group:
-                note_bot_spoke(target_id)
-                try:
-                    from .proactive_mood import confirm_delivered
-                    if reply.mood_reservation and confirm_delivered(target_id, reply.mood_reservation):
-                        logger.info(f"proactive_mood_delivered group_id={target_id}")
-                except Exception:
-                    logger.exception("proactive_mood_delivery_accounting_failed")
             logger.info(
                 f"codex_chat_send_from_maibot sent index={index} "
                 f"requested_reply_message_id={requested_reply_message_id or '-'} "
                 f"validated_reply_message_id={validated_reply_message_id or '-'} "
                 f"native_reply_segment={int(bool(validated_reply_message_id))}"
             )
+        except DeliveryUncertainError as exc:
+            logger.warning(f"codex_chat_capture_delivery_uncertain index={index} error={exc}")
+            break
         except Exception as exc:
             if getattr(reply, "mood_reservation", None):
                 logger.warning(f"proactive_mood_delivery_uncertain index={index}")
             logger.exception(f"codex_chat_send_from_maibot failed index={index} error={exc}")
     logger.info(
-        f"codex_chat_send_from_maibot done sent_count={sent_count} replies={len(result.replies)}"
+        f"codex_chat_send_from_maibot done sent_count={sent_count} replies={len(replies)}"
     )
+    return sent_count

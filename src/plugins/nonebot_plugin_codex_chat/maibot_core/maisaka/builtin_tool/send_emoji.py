@@ -32,6 +32,7 @@ from src.maisaka.context_messages import (
 from src.maisaka.reply_target_guard import evaluate_runtime_target
 from src.plugin_runtime.hook_payloads import serialize_prompt_messages
 from src.prompt.prompt_manager import prompt_manager
+from src.services.send_cooldown import DeliveryUncertainError
 
 from .context import BuiltinToolRuntimeContext
 
@@ -463,7 +464,7 @@ async def handle_tool(
     del context
     context_texts = [
         message.processed_plain_text.strip()
-        for message in tool_ctx.runtime._chat_history[-5:]
+        for message in tool_ctx.runtime.request_history[-5:]
         if isinstance(message, LLMContextMessage) and message.processed_plain_text.strip()
     ]
     structured_result: Dict[str, Any] = {
@@ -509,6 +510,8 @@ async def handle_tool(
             ),
             send_guard=send_guard,
         )
+    except DeliveryUncertainError:
+        raise
     except Exception as exc:
         logger.exception(f"{tool_ctx.runtime.log_prefix} 发送表情包时发生异常: {exc}")
         if _is_missing_visual_model_error(exc):

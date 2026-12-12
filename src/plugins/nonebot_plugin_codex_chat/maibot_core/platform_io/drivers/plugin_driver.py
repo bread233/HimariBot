@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol
 
 from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.types import DeliveryReceipt, DeliveryStatus, DriverDescriptor, DriverKind, RouteKey
+from src.services.send_cooldown import DeliveryUncertainError
 from src.plugin_runtime.host.component_timeout import resolve_component_rpc_timeout_ms
 
 if TYPE_CHECKING:
@@ -125,6 +126,8 @@ class PluginPlatformDriver(PlatformIODriver):
                 timeout_ms=self._timeout_ms,
             )
         except Exception as exc:
+            if route_key.platform == "onebot.v11":
+                raise DeliveryUncertainError(f"OneBot gateway delivery unknown: message={message.message_id}") from exc
             return DeliveryReceipt(
                 internal_message_id=message.message_id,
                 route_key=route_key,
@@ -134,7 +137,16 @@ class PluginPlatformDriver(PlatformIODriver):
                 error=str(exc),
             )
 
-        return self._build_receipt(message.message_id, route_key, response)
+        receipt = self._build_receipt(message.message_id, route_key, response)
+        if route_key.platform == "onebot.v11":
+            from src.plugins.nonebot_plugin_codex_chat.onebot_reply import receipt_message_id
+
+            if getattr(response, "error", None) or (
+                receipt.status == DeliveryStatus.SENT
+                and not receipt_message_id({"message_id": receipt.external_message_id})
+            ):
+                raise DeliveryUncertainError(f"OneBot gateway receipt unconfirmed: message={message.message_id}")
+        return receipt
 
     def _build_receipt(self, internal_message_id: str, route_key: RouteKey, response: Any) -> DeliveryReceipt:
         """将网关调用响应归一化为出站回执。

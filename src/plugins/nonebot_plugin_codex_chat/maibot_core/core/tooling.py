@@ -13,6 +13,7 @@ from typing import Any, Dict, Literal, Optional, Protocol, runtime_checkable
 
 from src.common.logger import get_logger
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
+from src.services.send_cooldown import DeliveryUncertainError
 
 logger = get_logger("core.tooling")
 
@@ -385,6 +386,12 @@ class ToolRegistry:
             if any(spec.name == invocation.tool_name and spec.enabled for spec in provider_specs):
                 try:
                     return await provider.invoke(invocation, context)
+                except DeliveryUncertainError as exc:
+                    logger.warning(f"工具投递结果不确定: tool={invocation.tool_name} error={exc}")
+                    return ToolExecutionResult(
+                        tool_name=invocation.tool_name, success=False, error_message=str(exc),
+                        metadata={"pause_execution": True, "delivery_uncertain": True},
+                    )
                 except Exception as exc:
                     logger.exception(
                         f"工具调用异常: tool={invocation.tool_name} provider={getattr(provider, 'provider_name', '')}",

@@ -1,23 +1,14 @@
-import importlib.util
+import asyncio
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 
-MODULE_PATH = Path(__file__).parents[1] / "onebot_reply.py"
-SPEC = importlib.util.spec_from_file_location("codex_chat_onebot_reply", MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader
-SPEC.loader.exec_module(MODULE)
+from src.plugins.nonebot_plugin_codex_chat import onebot_reply as MODULE
 
 
 def run_immediate(coroutine):
-    try:
-        coroutine.send(None)
-    except StopIteration as completed:
-        return completed.value
-    raise AssertionError("coroutine unexpectedly required an event loop")
+    return asyncio.run(asyncio.wait_for(coroutine, 2))
 
 
 class Component:

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import time
 from typing import Any, Optional
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot import logger
+from src.services.send_cooldown import DeliveryUncertainError, _shared, enter_transport
+from src.utils.recall_state import send_origin_id, was_recalled
 
 
 def validate_reply_route(
@@ -100,6 +105,64 @@ async def call_onebot_send(bot: Any, *, is_group: bool, target_id: str, message:
     return await bot.call_api("send_private_msg", user_id=int(target_id), message=message)
 
 
+def receipt_message_id(response: Any) -> str:
+    value = response.get("message_id") if isinstance(response, dict) else None
+    if type(value) is int:
+        return str(value) if value else ""
+    if isinstance(value, str):
+        value = value.strip()
+        digits = value.removeprefix("-")
+        if digits.isascii() and digits.isdecimal() and digits.strip("0"):
+            return value
+    return ""
+
+
+async def send_onebot_message(
+    bot: Any, *, is_group: bool, target_id: str, message: Message,
+    origin_id: str = "", on_delivered=None, transport=None,
+) -> Any:
+    bot_id = str(getattr(bot, "self_id", "") or "")
+    target_id = str(int(target_id))
+
+    async def deliver():
+        if is_group and origin_id and was_recalled(bot_id, target_id, origin_id):
+            logger.info(f"codex_chat_send_skipped_recalled target={target_id} origin={origin_id}")
+            return None
+        token = send_origin_id.set(origin_id or None)
+        enter_transport()
+        try:
+            response = (await transport() if transport is not None else await call_onebot_send(
+                bot, is_group=is_group, target_id=target_id, message=message,
+            ))
+            message_id = receipt_message_id(response)
+            if not message_id:
+                raise DeliveryUncertainError("OneBot response has no valid message_id")
+        except (Exception, asyncio.CancelledError) as exc:
+            raise DeliveryUncertainError(
+                f"OneBot delivery unknown bot={bot_id} group={is_group} target={target_id} origin={origin_id}"
+            ) from exc
+        finally:
+            send_origin_id.reset(token)
+
+        if is_group and origin_id and was_recalled(bot_id, target_id, origin_id):
+            try:
+                await bot.delete_msg(message_id=int(message_id))
+                logger.info(f"codex_chat_late_reply_recalled message_id={message_id} origin={origin_id}")
+            except Exception:
+                logger.exception(f"codex_chat_late_reply_recall_failed message_id={message_id}")
+        if on_delivered is not None:
+            try:
+                accounting = on_delivered(message_id)
+                if inspect.isawaitable(accounting):
+                    await accounting
+            except Exception:
+                logger.exception(f"codex_chat_send_accounting_failed message_id={message_id} target={target_id}")
+        return response
+
+    response, _ = await _shared.targets.send((bot_id, is_group, target_id), 0, deliver, entered=False)
+    return response
+
+
 async def send_captured_reply(
     bot: Any,
     reply: Any,
@@ -109,6 +172,7 @@ async def send_captured_reply(
     target_id: str,
     bot_self_id: str,
     ttl_seconds: float,
+    on_delivered=None,
 ) -> tuple[Any, str, str, Optional[Message]]:
     requested_id = str(getattr(reply, "reply_to_message_id", "") or "").strip()
     validated_id, reason = validate_reply_route(
@@ -125,5 +189,8 @@ async def send_captured_reply(
     message, _ = await build_onebot_message(raw, validated_id)
     if message is None:
         return None, validated_id, reason, None
-    response = await call_onebot_send(bot, is_group=is_group, target_id=target_id, message=message)
-    return response, validated_id, reason, message
+    response = await send_onebot_message(
+        bot, is_group=is_group, target_id=target_id, message=message,
+        origin_id=validated_id, on_delivered=on_delivered,
+    )
+    return response, validated_id, reason, message if response is not None else None
