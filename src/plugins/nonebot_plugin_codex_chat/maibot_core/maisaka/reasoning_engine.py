@@ -302,6 +302,10 @@ class MaisakaReasoningEngine:
             request = getattr(self._runtime, "current_request", None)
             if getattr(request, "image_unavailable", False):
                 continue
+            owned_drawing = (
+                getattr(request, "request_kind", None) == "Image"
+                and request.source_message_id == msg_id
+            )
             uid = clarification_user_id(message)
             try:
                 content = getattr(message, "processed_plain_text", "") or ""
@@ -310,7 +314,7 @@ class MaisakaReasoningEngine:
                 if not getattr(request, "image_thread_id", None):
                     if not validate_image_request_authorization(self._runtime, message, thread=None):
                         continue
-                    if (_IMAGE_NEW_REQUEST_PATTERN.search(content)
+                    if (owned_drawing or _IMAGE_NEW_REQUEST_PATTERN.search(content)
                             or (not image_reply_target_ids(message) and _IMAGE_REQUEST_PATTERN.search(content))):
                         create_image_thread(self._runtime.session_id, uid, msg_id)
             except (OSError, ValueError, sqlite3.Error) as exc:
@@ -341,7 +345,8 @@ class MaisakaReasoningEngine:
                 if cancel_image_task(self._runtime.session_id, uid):
                     clear_image_clarification(self._runtime.session_id, uid)
                     logger.info(f"{self._runtime.log_prefix} image_task_cancelled user_id={uid}")
-            elif _IMAGE_REQUEST_PATTERN.search(content) and not image_request_claimed(self._runtime.session_id, msg_id):
+            elif ((owned_drawing or _IMAGE_REQUEST_PATTERN.search(content))
+                  and not image_request_claimed(self._runtime.session_id, msg_id)):
                 stale = (task and task.get("status") in {"planning", "searching", "awaiting_clarification"}
                          and not task.get("job_id") and time.time() - float(task.get("updated_at", 0)) > 900)
                 explicit = re.search(r"(?:^|[，,。！？!?\s])(?:帮我|请|给我)?(?:画(?:一[张幅个]|个|张|幅)|绘制|生图)", content)

@@ -70,10 +70,11 @@ class Router:
         self._pokes: set[asyncio.Task] = set()
         self._direct: dict[str, tuple[RequestContext, asyncio.Task]] = {}
         self._direct_slots = {"Direct": asyncio.Semaphore(2), "Image": asyncio.Semaphore(1)}
+        self._intent_slots = asyncio.Semaphore(4)
         self.registry = registry
         self.image_pattern = image_pattern
 
-    def enqueue(self, message, *, mention_required=True):
+    def enqueue(self, message, *, mention_required=True, classify_explicit=False):
         self.registry._check_session([message])
         mid = str(message.message_id)
         if self.registry.seen(mid):
@@ -101,7 +102,9 @@ class Router:
                 (mention_required and is_direct_reply_target(message))):
             self.registry.remember(mid, image_unavailable=unavailable)
             return True
-        kind = "Image" if not unavailable and self.image_pattern.search(message.processed_plain_text or "") else "Direct"
+        kind = "Direct"
+        if not classify_explicit and not unavailable and self.image_pattern.search(message.processed_plain_text or ""):
+            kind = "Image"
         return self.registry.reserve(message, kind, image_unavailable=unavailable)
 
     def dispatch_direct(self, message) -> bool:
@@ -141,9 +144,11 @@ class Router:
     async def _run_direct(self, request):
         from .direct_requests import run_direct_request
 
-        async with self._direct_slots[request.request_kind]:
-            if not request.superseded and self.runtime._running:
-                await run_direct_request(self.runtime._reasoning_engine, request)
+        if not request.superseded and self.runtime._running:
+            await run_direct_request(
+                self.runtime._reasoning_engine, request,
+                slots=self._direct_slots, intent_slots=self._intent_slots,
+            )
 
     async def stop_direct(self):
         tasks = [task for _, task in self._direct.values()]
