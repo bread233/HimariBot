@@ -10,9 +10,10 @@ from uuid import uuid4
 
 from ..common.data_models.message_component_data_model import MessageSequence, TextComponent
 from ..llm_models.payload_content.tool_option import ToolCall
+from src.config.config import global_config
 from src.services import llm_service as llm_api
 
-from .context_messages import AssistantMessage
+from .context_messages import AssistantMessage, ReferenceMessage
 from .direct_reply_notice import render_failure_notice
 from .image_authorization import validate_image_request_authorization
 from .image_threads import cancellable_threads, reply_target_ids, thread_for_message, transition
@@ -35,8 +36,14 @@ _INTENT_INSTRUCTIONS = (
 )
 _IMAGE_INSTRUCTIONS = (
     "你负责为用户的明确绘图请求整理参数。只输出一个 JSON 对象。"
-    '信息足够时输出 {"action":"generate","prompt":"完整绘图描述","caption":"可选短说明",'
+    '信息足够时输出 {"action":"generate","subject":"bot","prompt":"完整绘图描述","caption":"可选短说明",'
     '"reference_msg_id":"可选，必须是用户明确附带或引用的原图消息ID","reference_image_url":"可选，只能是用户给的原图链接"}。'
+    "画面中有当前机器人本人时 subject=bot；只画发出原绘图请求的人时为 requester，其余为 other。"
+    "发给机器人的绘图要求里，作为画中人物的“你”是机器人，“我”是那句话的发言者；"
+    "“你帮我画一只猫”中的你和我都不是画中人物。引用里的代词按引用作者和被@对象理解。"
+    "“再画试试”等省略主体的请求，沿用当前引用的绘图请求或已核实任务中的主体。"
+    "主体确实无法确定时澄清。画机器人时使用配置中的身份和默认外貌，"
+    "保留用户明确指定的外貌改造、服装、场景和画风；prompt 里用具体名称或描述代替“你／我”。"
     '缺少必要信息时输出 {"action":"clarify","question":"需要确认的一个问题"}。'
     '仅在用户要求先搜索或指定作品角色且缺少外观信息时，可输出 {"action":"search","query":"一次搜索的关键词"}。'
     "普通题材直接生成，按同一任务的补充描述更新画面。用户发送或引用了原图时应保留其参考图来源。"
@@ -120,6 +127,8 @@ def _image_action(text, *, may_search):
     key = required.get(action) if isinstance(action, str) else None
     if key is None or not isinstance(data.get(key), str) or not data[key].strip():
         raise DirectRequestFailed("这次没有整理出可用的绘图参数，请稍后重试。")
+    if action == "generate" and "subject" in data and data["subject"] not in ("bot", "requester", "other"):
+        raise DirectRequestFailed("这次没能确认要画谁，请再明确一下绘图对象。")
     return data
 
 
@@ -134,14 +143,20 @@ async def _draw(engine, request, text):
     quoted = reply_target_ids(anchor)
     details = "\n".join(injected)
     context = f"本次明确绘图消息 ID={request.source_message_id}，正文={text!r}，引用消息 ID={quoted!r}。\n{details}"
+    bot = global_config.bot
+    system_prompt = (
+        f"{_IMAGE_INSTRUCTIONS}\n\n当前机器人：{bot.nickname}。别名：{', '.join(bot.alias_names)}。"
+        f"\n角色设定：{global_config.personality.personality}"
+    )
     evidence = None
     while not _done(request):
-        system_prompt = _IMAGE_INSTRUCTIONS + "\n\n任务数据：\n" + context
+        task_data = context
         if evidence is not None:
-            system_prompt += "\n已搜索一次。请根据以下资料生成或追问，不允许再次搜索：\n" + evidence
+            task_data += "\n已搜索一次。请根据以下资料生成或追问，不允许再次搜索：\n" + evidence
         response = await rt.run_sub_agent(
             context_message_limit=16, system_prompt=system_prompt,
             request_kind="direct_image", model_task_name="replyer",
+            extra_messages=[ReferenceMessage(content=task_data, timestamp=datetime.now(), display_prefix="[绘图请求]")],
         )
         if _done(request):
             return False
@@ -155,6 +170,14 @@ async def _draw(engine, request, text):
             await _reply(engine, request, reference="请就这次绘图提出这一条澄清问题：" + decision["question"][:450],
                          clarification=True)
             return False
+        subject = decision.get("subject")
+        if subject is None:
+            # Older model responses may omit the field on ordinary scenes. Never guess a persona.
+            identity_hints = ("你", "我", "自己", "自画像", bot.nickname, *bot.alias_names)
+            folded_context = context.casefold()
+            if any(hint and hint.casefold() in folded_context for hint in identity_hints):
+                raise DirectRequestFailed("这次没能确认要画谁，请再明确一下绘图对象。")
+        request.image_subject = subject or "other"
         args = {"msg_id": request.source_message_id, "prompt": decision["prompt"].strip(),
                 "caption": str(decision.get("caption") or "")[:500]}
         reference_id = decision.get("reference_msg_id")

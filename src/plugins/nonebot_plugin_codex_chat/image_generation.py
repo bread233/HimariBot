@@ -49,9 +49,23 @@ _HIMARI_VISUAL = (
 )
 
 
-def _image_request_prompt(prompt: str) -> str:
-    """Only enrich requests about Himari herself; do not change unrelated image requests."""
-    if _HIMARI_NEGATED.search(prompt):
+def _image_request_prompt(prompt: str, *, subject: str | None = None) -> str:
+    """Use the resolved subject for direct drawing, with compatibility for older callers."""
+    if subject == "bot":
+        from src.config.config import global_config
+
+        return (
+            f"{prompt}\n\n画面中代表机器人的人物是{global_config.bot.nickname}。"
+            f"以下角色设定仅用来确定该人物的身份和默认外貌：\n{global_config.personality.personality.strip()}\n"
+            "仅在用户明确改动时改变默认外貌。保留用户要求的服装、场景、姿势、画风、参考图和其他人物。"
+        )
+    if subject == "requester":
+        return (
+            f"{prompt}\n\n绘图描述中的「我」指原绘图请求的发言者。"
+            "以该发言者明确提供的外貌描述或关联的参考图为准；"
+            "外貌信息不足时，用符合场景的虚构形象表现。"
+        )
+    if subject is not None or _HIMARI_NEGATED.search(prompt):
         return prompt
     if _HIMARI_NAME.search(prompt) or _HIMARI_SELF.search(prompt):
         return f"{prompt}\n\n{_HIMARI_VISUAL}"
@@ -252,6 +266,7 @@ async def _notify_failed_image(job_id, session_id, uid, target_message, quote, f
 async def _generate_and_send(
     job_id: str, prompt: str, caption: str, session_id: str, target_message: object, quote: bool,
     reference_image_url: str = "", reference_image_bytes: bytes | None = None,
+    *, resolved_prompt: str | None = None,
 ) -> None:
     job_dir = _ROOT / job_id
     container = os.getenv("CODEX_CHAT_DOCKER_CONTAINER", "codexcli")
@@ -274,6 +289,7 @@ async def _generate_and_send(
                 logger.warning(f"generate_image job={job_id} stage=stale_reference_cleanup_failed exit_code={code} stderr_chars={len(stderr)}")
             if reference_image_url or reference_image_bytes is not None:
                 reference_path = await _prepare_reference(container, reference_image_url, job_id, reference_image_bytes)
+            image_prompt = _image_request_prompt(prompt) if resolved_prompt is None else resolved_prompt
             instruction = (
                 "Use your built-in image generation capability to create exactly one PNG image. "
                 "Call the image generation tool only once; do not regenerate to inspect its output or recover a path. "
@@ -286,7 +302,7 @@ async def _generate_and_send(
                 "retain the character name and franchise without inventing identifying features. " +
                 ("Use the attached image as the visual identity reference; preserve its recognizable "
                  "character design while changing only the requested scene. " if reference_path else "")
-                + "Image request: " + _image_request_prompt(prompt)
+                + "Image request: " + image_prompt
             )
             cmd = ["docker", "exec", "-i", container, "codex", "exec", "--json",
                 "-s", "read-only", "-C", "/opt/codex", "--skip-git-repo-check"]
@@ -343,7 +359,7 @@ async def _generate_and_send(
             )
             delivery_confirmed = sent is not None
             metadata = {
-                "job_id": job_id, "prompt": prompt, "caption": caption,
+                "job_id": job_id, "prompt": image_prompt, "caption": caption,
                 "reference_used": bool(reference_path),
                 "source_message_id": str(getattr(target_message, "message_id", "")),
                 "session_id": session_id, "user_id": uid,
@@ -459,7 +475,8 @@ def get_image_job_status(session_id: str, source_id: str) -> dict[str, str] | No
 
 async def _run_queued_image(previous: asyncio.Task | None, job_id: str, prompt: str,
                             caption: str, session_id: str, target_message: object, quote: bool,
-                            reference_image_url: str, reference_image_bytes: bytes | None) -> None:
+                            reference_image_url: str, reference_image_bytes: bytes | None,
+                            *, resolved_prompt: str | None = None) -> None:
     if previous is not None:
         try:
             await asyncio.shield(previous)
@@ -471,8 +488,9 @@ async def _run_queued_image(previous: asyncio.Task | None, job_id: str, prompt: 
                 raise
             # A fully cancelled predecessor has released its slot.
             pass
+    prompt_options = {"resolved_prompt": resolved_prompt} if resolved_prompt is not None else {}
     await _generate_and_send(job_id, prompt, caption, session_id, target_message,
-                             quote, reference_image_url, reference_image_bytes)
+                             quote, reference_image_url, reference_image_bytes, **prompt_options)
 
 
 async def _notify_image_accepted(job_id: str, prompt: str, session_id: str, target_message: object) -> None:
@@ -505,7 +523,10 @@ async def _notify_image_accepted(job_id: str, prompt: str, session_id: str, targ
         logger.exception(f"generate_image job={job_id} acceptance_notice_failed")
 
 
-def submit_image_job(prompt: str, caption: str, session_id: str, target_message: object, quote: bool, reference_image_url: str = "", reference_image_bytes: bytes | None = None) -> tuple[str, bool]:
+def submit_image_job(
+    prompt: str, caption: str, session_id: str, target_message: object, quote: bool,
+    reference_image_url: str = "", reference_image_bytes: bytes | None = None, *, subject: str | None = None,
+) -> tuple[str, bool]:
     """按会话与原消息永久去重；原子目录创建防止并发 Planner 重复提交。
 
     以持久化标记为准，重启后也不会自动重试同一原消息。
@@ -516,6 +537,7 @@ def submit_image_job(prompt: str, caption: str, session_id: str, target_message:
     source_id = str(getattr(target_message, "message_id", "") or "").strip()
     if not session_id or not source_id:
         raise RuntimeError("无法确认原始消息 ID，拒绝提交生图任务")
+    prompt_options = {"resolved_prompt": _image_request_prompt(prompt, subject=subject)} if subject is not None else {}
     key = hashlib.sha256(
         json.dumps(["onebot.v11", session_id, source_id], ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -566,7 +588,7 @@ def submit_image_job(prompt: str, caption: str, session_id: str, target_message:
             raise RuntimeError("绘图请求状态已变化，请重新发送新的绘图请求")
         task = asyncio.create_task(
             _run_queued_image(_QUEUE_TAIL, job_id, prompt, caption, session_id,
-                              target_message, quote, reference_image_url, reference_image_bytes),
+                              target_message, quote, reference_image_url, reference_image_bytes, **prompt_options),
             name=f"generate_image_{job_id}",
         )
         _QUEUE_TAIL = task

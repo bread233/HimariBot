@@ -242,9 +242,13 @@ async def handle_tool(
     try:
         if not image_thread:
             start_image_task(tool_ctx.runtime.session_id, target, new_request=new_image_request)
+        job_options = {}
+        if (getattr(owner, "request_kind", None) == "Image"
+                and owner.source_message_id == message_id and getattr(owner, "image_subject", None)):
+            job_options["subject"] = owner.image_subject
         job_id, created = submit_image_job(
             prompt, caption[:500], tool_ctx.runtime.session_id, target, True, reference_url,
-            reference_image_bytes=reference_bytes,
+            reference_image_bytes=reference_bytes, **job_options,
         )
     except RuntimeError as exc:
         return tool_ctx.build_failure_result(invocation.tool_name, str(exc))
