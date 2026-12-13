@@ -166,10 +166,11 @@ def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, au
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (t["id"],)).fetchone())
 
 
-def reply_target_ids(message):
+def reply_target_ids(message, *, text_only=False):
     return [str(getattr(part, "target_message_id", "") or "").strip()
             for part in (getattr(getattr(message, "raw_message", None), "components", ()) or ())
-            if type(part).__name__ == "ReplyComponent" and getattr(part, "target_message_id", None)]
+            if type(part).__name__ == "ReplyComponent" and getattr(part, "target_message_id", None)
+            and (not text_only or getattr(part, "target_is_text_only", False))]
 
 def create_thread(session, owner, root):
     """Same root is idempotent; independent roots do not replace each other."""

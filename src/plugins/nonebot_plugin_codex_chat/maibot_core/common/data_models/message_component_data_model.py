@@ -191,6 +191,7 @@ class ReplyComponent(BaseMessageComponentModel):
         target_message_sender_nickname: Optional[str] = None,
         target_message_sender_cardname: Optional[str] = None,
     ) -> None:
+        self.target_is_text_only = False
         assert isinstance(target_message_id, str), "ReplyComponent 的 target_message_id 必须是字符串类型"
         self.target_message_id = target_message_id
         """目标消息ID"""

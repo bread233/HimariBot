@@ -141,6 +141,7 @@ async def _draw(engine, request, text):
     if request.image_unavailable:
         raise DirectRequestFailed("绘图记录暂时无法读取，这次没有提交绘图。")
     quoted = reply_target_ids(anchor)
+    text_only_quotes = reply_target_ids(anchor, text_only=True)
     details = "\n".join(injected)
     context = f"本次明确绘图消息 ID={request.source_message_id}，正文={text!r}，引用消息 ID={quoted!r}。\n{details}"
     bot = global_config.bot
@@ -148,11 +149,18 @@ async def _draw(engine, request, text):
         f"{_IMAGE_INSTRUCTIONS}\n\n当前机器人：{bot.nickname}。别名：{', '.join(bot.alias_names)}。"
         f"\n角色设定：{global_config.personality.personality}"
     )
-    evidence = None
+    evidence = repair = None
+    identity_hints = ("你", "我", "自己", "自画像", bot.nickname, *bot.alias_names)
+    folded_context = context.casefold()
+    needs_subject = any(hint and hint.casefold() in folded_context for hint in identity_hints)
+    if text_only_quotes:
+        context += f"\n已核实的纯文字引用 ID={text_only_quotes!r}，只用来理解原要求；需要原图但没有附图时请澄清。"
     while not _done(request):
         task_data = context
         if evidence is not None:
             task_data += "\n已搜索一次。请根据以下资料生成或追问，不允许再次搜索：\n" + evidence
+        if repair:
+            task_data += f"\n上一轮参数未通过校验：{repair} 请修正并重新输出一个 JSON 对象。"
         response = await rt.run_sub_agent(
             context_message_limit=16, system_prompt=system_prompt,
             request_kind="direct_image", model_task_name="replyer",
@@ -160,7 +168,20 @@ async def _draw(engine, request, text):
         )
         if _done(request):
             return False
-        decision = _image_action(response.content, may_search=evidence is None)
+        try:
+            decision = _image_action(response.content, may_search=evidence is None)
+            reference_id = decision.get("reference_msg_id")
+            if decision["action"] == "generate":
+                if "subject" not in decision and needs_subject:
+                    raise DirectRequestFailed("这次没能确认要画谁，请再明确一下绘图对象。")
+                if isinstance(reference_id, str) and reference_id.strip() in text_only_quotes:
+                    raise DirectRequestFailed("引用消息只有文字。需要参考图时请附原图，否则省略 reference_msg_id。")
+        except DirectRequestFailed as exc:
+            logger.warning("direct_image_parameters_invalid msg_id=%s reason=%s", request.source_message_id, exc)
+            if repair is not None:
+                raise
+            repair = str(exc)
+            continue
         if decision["action"] == "search":
             search = await _call(engine, request, "web_search",
                                  {"query": decision["query"][:500], "category": "general"}, "为这条绘图请求检索一次。")
@@ -170,17 +191,9 @@ async def _draw(engine, request, text):
             await _reply(engine, request, reference="请就这次绘图提出这一条澄清问题：" + decision["question"][:450],
                          clarification=True)
             return False
-        subject = decision.get("subject")
-        if subject is None:
-            # Older model responses may omit the field on ordinary scenes. Never guess a persona.
-            identity_hints = ("你", "我", "自己", "自画像", bot.nickname, *bot.alias_names)
-            folded_context = context.casefold()
-            if any(hint and hint.casefold() in folded_context for hint in identity_hints):
-                raise DirectRequestFailed("这次没能确认要画谁，请再明确一下绘图对象。")
-        request.image_subject = subject or "other"
+        request.image_subject = decision.get("subject") or "other"
         args = {"msg_id": request.source_message_id, "prompt": decision["prompt"].strip(),
                 "caption": str(decision.get("caption") or "")[:500]}
-        reference_id = decision.get("reference_msg_id")
         if isinstance(reference_id, str) and reference_id.strip() in {request.source_message_id, *quoted}:
             args["reference_msg_id"] = reference_id.strip()
         reference_url = decision.get("reference_image_url")
@@ -190,6 +203,8 @@ async def _draw(engine, request, text):
         if result and result.success:
             return True
         if not _done(request):
+            reason = " ".join(result.content[:300].split()) if result else "工具未返回结果"
+            logger.warning("direct_image_submit_failed msg_id=%s reason=%s", request.source_message_id, reason)
             raise DirectRequestFailed("这次绘图任务没有提交成功，请检查参考图或稍后重试。")
     return False
 

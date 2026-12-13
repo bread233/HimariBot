@@ -488,7 +488,8 @@ async def convert_onebot_segments_to_maibot_components(
                 data.get("id") or data.get("message_id") or data.get("target_message_id") or ""
             ).strip()
             if target_message_id:
-                components.append(ReplyComponent(target_message_id=target_message_id))
+                reply_component = ReplyComponent(target_message_id=target_message_id)
+                components.append(reply_component)
                 append_plain(f"[回复:{target_message_id}]")
 
                 # reply 段通常只有目标消息 ID；主动展开一层引用内容，让模型
@@ -505,10 +506,14 @@ async def convert_onebot_segments_to_maibot_components(
                             reply_nickname = str(reply_sender.get("card") or reply_sender.get("nickname") or "").strip()
 
                         if reply_message is not None:
+                            original_segments = normalize_onebot_segments(reply_message)
+                            quoted_types = {segment["type"].strip().lower() for segment in original_segments}
+                            reply_component.target_is_text_only = (
+                                isinstance(reply_message, (list, tuple))
+                                and "text" in quoted_types and quoted_types <= {"text", "at"}
+                            )
                             quoted_segments = [
-                                quoted_segment
-                                for quoted_segment in normalize_onebot_segments(reply_message)
-                                if str(quoted_segment.get("type") or "").strip().lower() != "reply"
+                                segment for segment in original_segments if segment["type"].strip().lower() != "reply"
                             ]
                             quoted = await convert_onebot_segments_to_maibot_components(
                                 quoted_segments,
