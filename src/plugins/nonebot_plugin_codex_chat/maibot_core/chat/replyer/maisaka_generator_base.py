@@ -428,20 +428,31 @@ class BaseMaisakaReplyGenerator:
         del reference_info
         del expression_habits
         session_id = self._resolve_session_id(stream_id)
+        identity = self._build_personality_prompt()
+        output_instruction = self._build_replyer_output_instruction()
+        reply_style = global_config.personality.reply_style
+        group_attention = ""
 
         try:
+            group_attention = self._build_group_chat_attention_block(session_id)
+            reply_style = self._select_reply_style()
             system_prompt = self._load_prompt(
                 "maisaka_replyer",
                 bot_name=global_config.bot.nickname,
-                group_chat_attention_block=self._build_group_chat_attention_block(session_id),
-                replyer_output_instruction=self._build_replyer_output_instruction(),
-                identity=self._build_personality_prompt(),
-                reply_style=self._select_reply_style(),
+                group_chat_attention_block=group_attention,
+                replyer_output_instruction=output_instruction,
+                identity=identity,
+                reply_style=reply_style,
             )
-        except Exception:
-            system_prompt = "你是一个友好的 AI 助手，请根据聊天记录自然回复。"
+            if system_prompt.strip():
+                return system_prompt
+            logger.warning("Himari 回复模板为空，使用内置提示词")
+        except Exception as exc:
+            logger.warning(f"Himari 回复模板构建失败，使用内置提示词: {type(exc).__name__}")
 
-        return system_prompt
+        return "\n\n".join(
+            part for part in (identity, "请结合聊天记录自然回复。", reply_style, group_attention, output_instruction) if part
+        )
 
     def _build_reply_instruction(self) -> str:
         if getattr(global_config.chat, "enable_replyer_format_output", False):

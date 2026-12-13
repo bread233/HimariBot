@@ -54,6 +54,7 @@ class RequestContext:
     tool_history: list[ToolResultMessage] = field(default_factory=list)
     confirmed_ids: set[str] = field(default_factory=set)
     uncertain_ids: set[str] = field(default_factory=set)
+    image_subject: Literal["bot", "requester", "other"] | None = None
 
     @property
     def state(self) -> RequestState:
