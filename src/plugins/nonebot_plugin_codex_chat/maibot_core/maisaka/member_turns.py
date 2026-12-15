@@ -71,7 +71,8 @@ def match(bot_id, group_id, sender, quotes, targets, text):
     body = text.strip(" 。！!，,")
     prefix = r"(?:就是|是|指的是|我说的是|我指的是|选)(?:他|她|这位|这个人|这个)?"
     if others:
-        if len(others) != 1 or (body or not quotes) and not re.fullmatch(prefix, body):
+        quoted_selection = bool(quotes and body in {"", "他", "她", "这位", "这个人", "这个"})
+        if len(others) != 1 or not (quoted_selection or re.fullmatch(prefix, body)):
             return None
         qq = next(iter(others))
     else:

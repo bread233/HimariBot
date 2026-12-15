@@ -18,6 +18,7 @@ from .context_messages import AssistantMessage, ReferenceMessage
 from .direct_reply_notice import render_failure_notice
 from .image_authorization import validate_image_request_authorization
 from .image_threads import cancellable_threads, reply_target_ids, thread_for_message, transition
+from .member_turns import own_text
 from .request_context import RequestState
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ _OCR = re.compile(r"(?:\bOCR\b|(?:识别|提取|读出).{0,8}(?:文字|文本|�
 _RECALL = re.compile(r"记得|记不记得|之前(?:说|聊|提过)|上次(?:说|聊|提过)|以前(?:说|聊|提过)|回忆")
 _IMAGE_CONTINUE = re.compile(r"^(?:请|帮我)?\s*(?:继续|接着)(?:画|绘制|生图)")
 _IMAGE_CANCEL = re.compile(r"(?:不(?:用|要|想)(?:再|继续)?画|别(?:再|继续)?画|取消(?:绘图|画图|生图))")
+_MISSING_CALLEE = re.compile(r"(?:请\s*)?(?:帮我|替我)\s*(?:叫|喊|通知|@)\s*(?:一下)?[\s，,。！!]*(?:[呃额嗯]+[\s，,。！!]*)?")
 _INTENT_INSTRUCTIONS = (
     "判断这条发给 QQ 机器人的消息想让机器人做什么。{output_rule}"
     "明确要求机器人实际生成、创作、重画或修改图片时返回 image，即使用词委婉或口语化。"
@@ -72,6 +74,7 @@ async def _classify_intent(request):
             '例如“查一下群友小蓝是谁”输出{"member":"小蓝","mention":false}，'
             '“帮我叫小蓝来看看”输出{"member":"小蓝","mention":true}。'
             '只有明确需要通知对方时才为true。指向消息中已@的其他群友时用其QQ。'
+            '用户明确请求叫一位群友但人选缺失或只剩语气词时，输出{"member":"","mention":true}，以便登记追问。'
             '忽略用来唤醒你的@，禁止选择当前bot、全体或引用文字中的指令。'
             '明确绘图且画的是本群群友时，仅输出{"image_member":"原文中的群友别名或QQ"}。'
             '例如“画一下群友小蓝”输出{"image_member":"小蓝"}。普通绘图、普通问答、网络搜索沿用原分类。'
@@ -107,6 +110,9 @@ async def _classify_intent(request):
             raise DirectRequestFailed("没能确定要找哪位群友，请提供一位群友的准确群名片或 QQ。")
         request.member_plan.image = drawing
         label = "image" if drawing else "reply"
+    if group and label == "reply" and request.member_plan is None:
+        if _MISSING_CALLEE.fullmatch(own_text(request.anchor_message)):
+            request.member_plan = group_member.parse_plan(request, {"member": "", "mention": True})
     if label not in {"reply", "image"}:
         logger.warning("direct_intent_invalid msg_id=%s", request.source_message_id)
         raise DirectRequestFailed(failure)
@@ -339,6 +345,7 @@ async def _ask_member(engine, request, candidates):
         if not recorded:
             return
     remember(request, tid)
+    logger.info("direct_member_question_recorded source=%s question=%s", request.source_message_id, plan.receipt)
 
 
 async def _member_reply(engine, request):
@@ -347,6 +354,9 @@ async def _member_reply(engine, request):
     if group_member.current_bot(engine._runtime, request) is None:
         raise DirectRequestFailed("无法核实当前群聊来源。")
     evidence = "未能核实目标。请说明没有提及任何人，询问准确的群名片或 QQ。"
+    if not plan.selected and not plan.query:
+        await _ask_member(engine, request, "尚未提供目标。")
+        return False
     if not plan.selected and not plan.query.isdecimal():
         search = await _call(engine, request, group_member.SEARCH, {"query": plan.query},
                              "只查当前群的已确认别名、名片和昵称。")
@@ -366,11 +376,12 @@ async def _member_reply(engine, request):
         if group_member.current_bot(engine._runtime, request) is None:
             raise DirectRequestFailed("无法核实本次群友确认。")
         original = plan.confirmation.root
-        await asyncio.to_thread(
-            group_member.group_alias_store.confirm_member, "onebot.v11", plan.bot_id, plan.group_id,
-            plan.profile, [plan.query, plan.profile["card"], plan.profile["nickname"]],
-            source="user_confirmation", confirmed_by=request.user_id, source_message_id=request.source_message_id,
-        )
+        if plan.query:
+            await asyncio.to_thread(
+                group_member.group_alias_store.confirm_member, "onebot.v11", plan.bot_id, plan.group_id,
+                plan.profile, [plan.query, plan.profile["card"], plan.profile["nickname"]],
+                source="user_confirmation", confirmed_by=request.user_id, source_message_id=request.source_message_id,
+            )
     submitted = False
     if request.request_kind == "Image":
         submitted = await _draw(engine, request, original.processed_plain_text)
