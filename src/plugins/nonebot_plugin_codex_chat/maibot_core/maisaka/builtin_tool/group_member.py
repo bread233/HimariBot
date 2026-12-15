@@ -69,6 +69,8 @@ def parse_plan(request, data):
             or not valid_onebot_id(bot_id) or not valid_onebot_id(group_id)):
         return None
     query = data["member"].strip()
+    if not query and data["mention"]:
+        return MemberPlan("", True, bot_id, group_id)
     key = _normalized(query)
     if not key or len(query) > 64 or key.lstrip("@") in {"all", "全体", "所有人", "全体成员"}:
         return None
