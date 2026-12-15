@@ -214,6 +214,19 @@ def _record_inbound_route(event: MessageEvent, bot: Bot) -> None:
         _inbound_route_by_message_id.pop(k, None)
 
 
+def bound_group_bot(source_id: str, bot_id: str, group_id: str) -> Optional[Bot]:
+    """人物工具只允许使用本条入站消息对应的机器人，不使用单机器人兜底。"""
+    valid, _ = validate_reply_route(
+        _inbound_route_by_message_id, source_id, is_group=True, target_id=group_id,
+        bot_self_id=bot_id, ttl_seconds=_INBOUND_ROUTE_TTL_SECONDS,
+    )
+    bot = _onebot_bots_by_self_id.get(bot_id)
+    if (valid and bot_id and _inbound_route_by_message_id[valid].get("bot_self_id") == bot_id
+            and str(getattr(bot, "self_id", "")) == bot_id):
+        return bot
+    return None
+
+
 def _lookup_inbound_route(
     message: Any,
     reply_message_id: str = "",
@@ -333,6 +346,7 @@ def _build_onebot_message_text(message: Any) -> tuple[Optional[str], list[str]]:
 async def _build_onebot_message(
     message: Any,
     validated_reply_message_id: str = "",
+    *, bot: Any = None, group_id: str = "",
 ) -> tuple[Optional[Any], list[str]]:
     """从 SessionMessage 构建 NoneBot Message，支持文本 + 图片 + 表情组件。
 
@@ -343,7 +357,7 @@ async def _build_onebot_message(
     """
 
     try:
-        return await build_onebot_message(message, validated_reply_message_id)
+        return await build_onebot_message(message, validated_reply_message_id, bot=bot, group_id=group_id)
     except Exception as exc:
         logger.warning(f"codex_chat_host_send_message_build_failed error={type(exc).__name__}: {exc}")
         return None, []
@@ -376,7 +390,16 @@ async def _codex_chat_host_send_interceptor(
             message_user_id_outbound = str(getattr(user_info, "user_id", "") or "").strip()
 
     # 1. 查 inbound route
-    route = _lookup_inbound_route(message, reply_message_id, reply_message)
+    member_route = (getattr(message_info, "additional_config", None) or {}).get("direct_member_route")
+    if member_route:
+        source_id, expected_bot, expected_group, expected_mentions = member_route
+        quote_id = resolve_reply_message_id(reply_message_id, message, reply_message)
+        if (message_group_id != expected_group or (quote_id and quote_id != source_id)
+                or bound_group_bot(source_id, expected_bot, expected_group) is None):
+            return False
+        route = _inbound_route_by_message_id[source_id]
+    else:
+        route = _lookup_inbound_route(message, reply_message_id, reply_message)
     if route is not None and message_group_id and (
         not route.get("is_group") or str(route.get("target_id")) != message_group_id
     ):
@@ -456,7 +479,15 @@ async def _codex_chat_host_send_interceptor(
     onebot_msg, unsupported_kinds = await _build_onebot_message(
         message,
         validated_reply_message_id=validated_reply_message_id,
+        bot=bot,
+        group_id=target_id if is_group and route_bot_self_id and route_bot_self_id == bot_self_id else "",
     )
+    if member_route:
+        # 成员可能在生成回复期间退群，不能降级为仅文字或改由其他机器人发送。
+        if (not onebot_msg or bound_group_bot(source_id, expected_bot, expected_group) is not bot
+                or tuple(part.data["qq"] for part in onebot_msg if part.type == "at") != expected_mentions
+                or not any(part.type == "text" for part in onebot_msg)):
+            return False
     if onebot_msg is None:
         if unsupported_kinds:
             logger.info(
@@ -486,7 +517,7 @@ async def _codex_chat_host_send_interceptor(
             is_group=is_group,
             target_id=target_id,
             message=onebot_msg,
-            origin_id=validated_reply_message_id or (
+            origin_id=source_id if member_route else validated_reply_message_id or (
                 requested_reply_message_id if resolved_via == "route" else ""
             ),
             on_delivered=lambda mid: _account_group_delivery(target_id, mid) if is_group else None,
@@ -698,14 +729,22 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
     at_others = sorted(target for target in at_targets if target != bot_self_id)
     if isinstance(event, GroupMessageEvent):
         note_group_activity(str(event.group_id), at_bot)
+        if not at_bot:
+            from .social_aliases import observe
+            await observe(bot, event, raw_message_for_addressing)
 
     if isinstance(event, GroupMessageEvent) and at_others and not at_bot:
-        logger.info(
-            f"codex_chat_trigger_skip reason=addressed_to_other "
-            f"at_targets={sorted(at_targets)} bot_self_id={bot_self_id} "
-            f"message_id={getattr(event, 'message_id', '')}"
-        )
-        return
+        from src.maisaka.member_turns import match
+        quotes = {str(s.data.get("id")) for s in raw_message_for_addressing if s.type == "reply"}
+        confirmation = match(bot_self_id, str(event.group_id), str(event.user_id), quotes,
+                             at_targets, raw_message_for_addressing.extract_plain_text())
+        if not confirmation:
+            logger.info(
+                f"codex_chat_trigger_skip reason=addressed_to_other "
+                f"at_targets={sorted(at_targets)} bot_self_id={bot_self_id} "
+                f"message_id={getattr(event, 'message_id', '')}"
+            )
+            return
 
     if at_bot:
         logger.info(
@@ -818,6 +857,7 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
         bot_self_id=bot_self_id,
         sender_role=sender_role,
         bot_role=bot_role,
+        sender_is_owner=plugin_config.codex_chat_owner_qq is not None and str(event.user_id) == str(plugin_config.codex_chat_owner_qq),
         at_targets=sorted(at_targets),
         at_bot=at_bot,
         at_others=at_others,

@@ -25,7 +25,7 @@ async def _resolve_reference_image_bytes(runtime: object, target: object, refere
     session_id = str(getattr(runtime, "session_id", "") or "")
     if not session_id or str(getattr(target, "session_id", "") or "") != session_id:
         raise ValueError("无法确认生图请求所属会话。")
-    source = runtime.find_source_message_by_id(reference_msg_id)
+    source = target if reference_msg_id == str(target.message_id) else runtime.find_source_message_by_id(reference_msg_id)
     if source is not None and str(getattr(source, "session_id", "") or "") != session_id:
         raise ValueError("参考图消息不属于当前会话。")
     request_parts = getattr(getattr(target, "raw_message", None), "components", ()) or ()
@@ -219,9 +219,12 @@ async def handle_tool(
             invocation.tool_name,
             "之前的绘图请求包含参考图。请用户在新消息里重新附图或明确引用原图，并传入 reference_msg_id；不得忽略参考图直接生图。",
         )
+    # Only a verified, owned member continuation can retain its original reference scope.
+    plan = getattr(owner, "member_plan", None)
+    reference_target = plan.confirmation.root if plan and plan.confirmation else target
     if not reference_msg_id and not reference_url:
-        parts = getattr(target.raw_message, "components", ()) or ()
-        sources = [target]
+        parts = getattr(reference_target.raw_message, "components", ()) or ()
+        sources = [reference_target]
         for part in parts:
             if isinstance(part, ReplyComponent):
                 source = tool_ctx.runtime.find_source_message_by_id(str(part.target_message_id or ""))
@@ -235,7 +238,7 @@ async def handle_tool(
     reference_bytes = None
     if reference_msg_id:
         try:
-            reference_bytes = await _resolve_reference_image_bytes(tool_ctx.runtime, target, reference_msg_id)
+            reference_bytes = await _resolve_reference_image_bytes(tool_ctx.runtime, reference_target, reference_msg_id)
         except ValueError as exc:
             rejected.add(failure_key)
             return tool_ctx.build_failure_result(invocation.tool_name, str(exc))

@@ -848,6 +848,9 @@ async def _send_via_platform_io(
     Returns:
         bool: 发送成功时返回 ``True``。
     """
+    # 请求路由只交给 OneBot 拦截器，不让序列化的 Hook 负载改写授权范围。
+    extra = getattr(getattr(message, "message_info", None), "additional_config", None) or {}
+    member_route = extra.pop("direct_member_route", None)
     before_send_result, message = await _invoke_send_hook(
         "send_service.before_send",
         message,
@@ -857,6 +860,10 @@ async def _send_via_platform_io(
         storage_message=storage_message,
         show_log=show_log,
     )
+    if member_route:
+        if before_send_result.aborted or _shared.interceptor is None:
+            return None
+        message.message_info.additional_config["direct_member_route"] = member_route
     if before_send_result.aborted:
         synthetic_payload = before_send_result.kwargs.get("synthetic_sent_message")
         if isinstance(synthetic_payload, dict):
@@ -910,6 +917,8 @@ async def _send_via_platform_io(
                 logger.exception(f"[SendService] 发送已确认但写入失败: message={host_synthetic.message_id}")
             return host_synthetic
 
+    if member_route:
+        return None  # 人物回复不能回退到其他平台或账号。
     before_kwargs = before_send_result.kwargs
     typing = _coerce_bool(before_kwargs.get("typing"), typing)
     set_reply = _coerce_bool(before_kwargs.get("set_reply"), set_reply)
@@ -1027,6 +1036,10 @@ async def send_session_message_with_message(
         if queue_guard is not None and not queue_guard():
             return None
         origin_id = reply_message_id or getattr(message, "reply_to", None)
+        if not origin_id:
+            extra = getattr(getattr(message, "message_info", None), "additional_config", None) or {}
+            if extra.get("direct_member_route"):
+                origin_id = extra["direct_member_route"][0]
         delivery_key = (str(maisaka_source_kind), origin_id) if origin_id else None
         if delivery_is_uncertain(session_id, delivery_key):
             raise DeliveryUncertainError(f"Previous delivery unknown session={session_id} origin={origin_id}")
@@ -1156,6 +1169,7 @@ async def _send_to_target_with_message(
     sync_to_maisaka_history: bool = False,
     maisaka_source_kind: str = "outbound_send",
     queue_guard: Callable[[], bool] | None = None,
+    direct_member_route: tuple[str, str, str, tuple[str, ...]] | None = None,
 ) -> Optional[SessionMessage]:
     """向指定目标构建并发送消息。
 
@@ -1211,6 +1225,8 @@ async def _send_to_target_with_message(
         storage_message = _coerce_bool(after_build_kwargs.get("storage_message"), storage_message)
         show_log = _coerce_bool(after_build_kwargs.get("show_log"), show_log)
 
+        if direct_member_route is not None:
+            outbound_message.message_info.additional_config["direct_member_route"] = direct_member_route
         sent_message = await send_session_message_with_message(
             outbound_message,
             typing=typing,

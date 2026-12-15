@@ -681,6 +681,9 @@ class MaisakaHeartFlowChatting:
                    and self.requests.dispatched_directly(self.message_cache[self._last_processed_index].message_id)):
                 self._last_processed_index += 1
             return
+        if onebot and self.chat_stream.is_group_session and self._running:
+            from src.plugins.nonebot_plugin_codex_chat.social_aliases import add_sender_aliases
+            await add_sender_aliases(self, message)
         if self._agent_state == self._STATE_RUNNING:
             self._message_debounce_required = True
         if self._agent_state == self._STATE_RUNNING and self._planner_interrupt_flag is not None:

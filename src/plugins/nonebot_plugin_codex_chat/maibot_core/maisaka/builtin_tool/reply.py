@@ -8,6 +8,7 @@ import traceback
 from src.chat.replyer.replyer_manager import replyer_manager
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME
 from src.common.data_models.message_component_data_model import (
+    AtComponent,
     MessageSequence,
     TextComponent,
 )
@@ -261,6 +262,24 @@ async def handle_tool(
         )
 
     reply_sequences = await tool_ctx.post_process_reply_message_sequences_async(reply_text)
+    owner = getattr(tool_ctx.runtime, "current_request", None)
+    plan = getattr(owner, "member_plan", None)
+    sanitized = False
+    if ((plan or getattr(owner, "request_kind", None) == "Direct")
+            and tool_ctx.runtime.chat_stream.platform == HOST_PLATFORM_ONEBOT_V11):
+        # Direct 的模型格式化输出不能自行授权 user_id、历史消息或同名群友。
+        components = flatten_message_components(reply_sequences)
+        clean = [part for part in components if getattr(part, "format_name", "") != "at"]
+        if plan or len(clean) != len(components):
+            if not any(isinstance(part, TextComponent) and part.text.strip() for part in clean):
+                return tool_ctx.build_failure_result(invocation.tool_name, "缺少回复正文。")
+            mentions = owner.group_mention_user_ids
+            if mentions:
+                if not plan or not plan.profiled or not plan.mention or mentions != {plan.selected}:
+                    return tool_ctx.build_failure_result(invocation.tool_name, "未核实本次提及对象。")
+                clean.insert(0, AtComponent(plan.selected))
+            sanitized = True
+            reply_sequences = [MessageSequence(clean)]
     reply_segments = [build_visible_text_from_sequence(sequence) for sequence in reply_sequences]
     combined_reply_text = "".join(reply_segments)
     target_max_age = float(config_module.global_config.chat.reply_target_max_age_seconds)
@@ -273,8 +292,14 @@ async def handle_tool(
             f"发送目标已失效：{target_guard.reason}",
             metadata={**reply_metadata, "pause_execution": True},
         )
-    owner = getattr(tool_ctx.runtime, "current_request", None)
     queue_options = {}
+    if plan:
+        from .group_member import current_bot
+        if target_message is not owner.anchor_message or not current_bot(tool_ctx.runtime, owner):
+            return tool_ctx.build_failure_result(invocation.tool_name, "本次群聊来源已失效。")
+        queue_options["direct_member_route"] = (
+            owner.source_message_id, plan.bot_id, plan.group_id, tuple(owner.group_mention_user_ids),
+        )
     if (
         tool_ctx.runtime.chat_stream.platform == HOST_PLATFORM_ONEBOT_V11
         and getattr(owner, "request_kind", None) in {"Direct", "Image"}
@@ -301,6 +326,7 @@ async def handle_tool(
         use_host_full_text_fast_path = (
             is_onebot_v11_platform
             and bool(reply_text)
+            and not sanitized
             and _is_all_plain_text_sequences(reply_sequences)
         )
         if tool_ctx.runtime.chat_stream.platform == CLI_PLATFORM_NAME:
@@ -438,6 +464,8 @@ async def handle_tool(
             metadata=reply_metadata,
         )
 
+    if plan and len(sent_message_ids) == 1:
+        plan.receipt = sent_message_ids[0]
     target_user_info = target_message.message_info.user_info
     target_user_name = target_user_info.user_cardname or target_user_info.user_nickname or target_user_info.user_id
     bot_name = config_module.global_config.bot.nickname.strip() or "Himari"

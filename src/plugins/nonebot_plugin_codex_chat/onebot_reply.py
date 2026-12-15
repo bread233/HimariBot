@@ -60,7 +60,31 @@ def _component_kind(component: Any) -> str:
     return format_name() if callable(format_name) else (format_name or type(component).__name__)
 
 
-async def build_onebot_message(message: Any, validated_reply_message_id: str = "") -> tuple[Optional[Message], list[str]]:
+def valid_onebot_id(value: str) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 19 and value.isascii()
+            and value.isdecimal() and value[0] != "0" and int(value) < 2**63)
+
+
+async def verified_group_member(bot: Any, group_id: str, qq: str) -> Optional[dict]:
+    if bot is None or not valid_onebot_id(group_id) or not valid_onebot_id(qq):
+        return None
+    try:
+        member = await bot.call_api(
+            "get_group_member_info", group_id=int(group_id), user_id=int(qq), no_cache=True,
+        )
+        if (isinstance(member, dict) and str(member.get("user_id")) == qq
+                and str(member.get("group_id")) == group_id
+                and member.get("role") in {"owner", "admin", "member"}):
+            return member
+    except Exception:
+        logger.warning("codex_chat_group_member_verification_failed")
+    return None
+
+
+async def build_onebot_message(
+    message: Any, validated_reply_message_id: str = "", *,
+    bot: Any = None, group_id: str = "",
+) -> tuple[Optional[Message], list[str]]:
     parts: list[MessageSegment] = []
     if validated_reply_message_id:
         parts.append(MessageSegment.reply(validated_reply_message_id))
@@ -82,6 +106,13 @@ async def build_onebot_message(message: Any, validated_reply_message_id: str = "
             text = str(getattr(component, "text", "") or "").strip()
             if text:
                 parts.append(MessageSegment.text(text))
+            continue
+        if kind == "at":
+            qq = str(getattr(component, "target_user_id", "") or "")
+            if await verified_group_member(bot, group_id, qq):
+                parts.append(MessageSegment.at(int(qq)))
+                continue
+            unsupported.append("at")
             continue
         if kind in {"image", "emoji"}:
             binary_data = getattr(component, "binary_data", None) or b""
@@ -186,7 +217,12 @@ async def send_captured_reply(
     raw = getattr(reply, "raw", None)
     if raw is None:
         raw = type("CapturedText", (), {"raw_message": None, "processed_plain_text": reply.text})()
-    message, _ = await build_onebot_message(raw, validated_id)
+    message, _ = await build_onebot_message(
+        raw, validated_id, bot=bot,
+        group_id=target_id if is_group and validated_id and bot_self_id
+        and str(getattr(bot, "self_id", "")) == bot_self_id
+        and str(routes[validated_id].get("bot_self_id", "")) == bot_self_id else "",
+    )
     if message is None:
         return None, validated_id, reason, None
     response = await send_onebot_message(

@@ -526,6 +526,8 @@ async def convert_onebot_segments_to_maibot_components(
                             )
                             sender_label = reply_nickname or reply_user_id or "未知用户"
                             append_plain(f"[引用消息开始 sender={sender_label}]")
+                            for part in quoted.components:
+                                part._onebot_quoted = True
                             components.extend(quoted.components)
                             if quoted.plain_text:
                                 append_plain(quoted.plain_text)
