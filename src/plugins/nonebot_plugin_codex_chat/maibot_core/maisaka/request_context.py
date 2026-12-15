@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from .reply_target_guard import collect_active_reply_request_ids, is_direct_reply_target
 
 if TYPE_CHECKING:
+    from .builtin_tool.group_member import MemberPlan
     from .context_messages import ToolResultMessage
 
 
@@ -55,6 +56,8 @@ class RequestContext:
     confirmed_ids: set[str] = field(default_factory=set)
     uncertain_ids: set[str] = field(default_factory=set)
     image_subject: Literal["bot", "requester", "other"] | None = None
+    group_mention_user_ids: set[str] = field(default_factory=set)
+    member_plan: MemberPlan | None = None
 
     @property
     def state(self) -> RequestState:
@@ -85,6 +88,8 @@ class RequestContext:
         self.pending_image_failure_ids.clear()
         self.image_validation_failures.clear()
         self.web_search_queries.clear()
+        self.group_mention_user_ids.clear()
+        self.member_plan = None
         self.continuation_anchor_id = None
         self.last_reasoning_content = ""
         # Evidence stays on the detached context; the scope keeps no completed requests.

@@ -9,6 +9,7 @@ from src.config.config import global_config
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 
+from . import group_member
 from .context import BuiltinToolRuntimeContext
 from .continue_tool import get_tool_spec as get_continue_tool_spec
 from .continue_tool import handle_tool as handle_continue_tool
@@ -94,6 +95,9 @@ BUILTIN_TOOL_ENTRIES: List[BuiltinToolEntry] = [
     BuiltinToolEntry("wait", get_wait_tool_spec, handle_wait_tool, stage="timing", chat_scope="private"),
     BuiltinToolEntry("finish", get_finish_tool_spec, handle_finish_tool, stage="action"),
     BuiltinToolEntry("reply", get_reply_tool_spec, handle_reply_tool, stage="action"),
+    *(BuiltinToolEntry(name, lambda name=name: group_member.get_tool_spec(name),
+                       group_member.handle_tool, stage="action", visibility="hidden", chat_scope="group")
+      for name in group_member.TOOLS),
     BuiltinToolEntry("poke", get_poke_tool_spec, handle_poke_tool, stage="action", chat_scope="group"),
     BuiltinToolEntry("generate_image", get_generate_image_tool_spec, handle_generate_image_tool, stage="action"),
     BuiltinToolEntry(

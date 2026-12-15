@@ -373,6 +373,7 @@ class MaibotInboundMessage:
     bot_self_id: str = ""
     sender_role: str | None = None
     bot_role: str | None = None
+    sender_is_owner: bool = False
     at_targets: list[str] = field(default_factory=list)
     at_bot: bool = False
     at_others: list[str] = field(default_factory=list)
@@ -480,6 +481,7 @@ async def handle_inbound_message(
         ),
         additional_config={
             "sender_role": inbound.sender_role if inbound.group_id else None,
+            "sender_is_owner": inbound.sender_is_owner,
             "bot_role": inbound.bot_role if inbound.group_id else None,
             "bot_self_id": inbound.bot_self_id if inbound.group_id else None,
             "at_bot": inbound.at_bot,

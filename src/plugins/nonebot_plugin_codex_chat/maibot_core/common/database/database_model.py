@@ -419,3 +419,25 @@ class ChatSession(SQLModel, table=True):
     platform: str = Field(index=True, max_length=100)  # 会话所在平台
     account_id: Optional[str] = Field(default=None, index=True, max_length=255, nullable=True)  # 平台账号 ID
     scope: Optional[str] = Field(default=None, index=True, max_length=255, nullable=True)  # 路由作用域
+
+
+class PersonGroupAlias(SQLModel, table=True):
+    """Confirmed aliases scoped to one bot and group."""
+    __tablename__ = "person_group_alias"
+    __table_args__ = (
+        UniqueConstraint("platform", "bot_self_id", "group_id", "normalized_alias", "person_id"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str
+    bot_self_id: str
+    group_id: str
+    person_id: str = Field(foreign_key="person_info.person_id", index=True, ondelete="CASCADE")
+    alias: str
+    normalized_alias: str
+    source: str
+    confirmed_by: str
+    source_message_id: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    confirmed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_used_at: Optional[datetime] = Field(default=None)

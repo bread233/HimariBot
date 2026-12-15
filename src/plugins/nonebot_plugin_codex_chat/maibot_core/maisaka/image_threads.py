@@ -79,7 +79,7 @@ def thread_context(thread_id):
 
 
 def record_question(thread_id, session, owner, msg_ids, request, question, *, now=None,
-                    expected_version=None, source_id=None):
+                    expected_version=None, source_id=None, member_question=False):
     """Atomically index delivered bot questions and refresh only this live thread."""
     now = time.time() if now is None else float(now)
     ids = [str(mid) for mid in msg_ids if str(mid)]
@@ -100,12 +100,13 @@ def record_question(thread_id, session, owner, msg_ids, request, question, *, no
             current_source = (turn and turn["latest_reply"]) or t["root"]
             if source_id != current_source:
                 return None
+        role = "member_question" if member_question else "bot"
         for mid in ids:
             old = db.execute("SELECT thread_id,role FROM messages WHERE session=? AND msg_id=?",
                              (session, mid)).fetchone()
-            if old and (old["thread_id"] != thread_id or old["role"] != "bot"):
+            if old and (old["thread_id"] != thread_id or old["role"] != role):
                 raise ValueError("Question already belongs to another thread")
-            db.execute("INSERT OR IGNORE INTO messages VALUES (?,?,?,'bot')", (session, mid, thread_id))
+            db.execute("INSERT OR IGNORE INTO messages VALUES (?,?,?,?)", (session, mid, thread_id, role))
         db.execute("""INSERT INTO thread_context(thread_id,request,question) VALUES (?,?,?)
             ON CONFLICT(thread_id) DO UPDATE SET
             request=CASE WHEN request='' THEN excluded.request ELSE request END,
@@ -117,7 +118,7 @@ def record_question(thread_id, session, owner, msg_ids, request, question, *, no
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
 
 
-def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, authorize=None):
+def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, authorize=None, member_thread=None):
     """Receipt and timeout compete under one SQLite write lock."""
     now = time.time() if now is None else float(now)
     quote_ids = set(quote_ids)
@@ -126,13 +127,15 @@ def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, au
     with _connect(timeout=0.15) as db:
         db.execute("BEGIN IMMEDIATE")
         matches = db.execute("""SELECT DISTINCT t.* FROM threads t
-            JOIN messages m ON m.thread_id=t.id WHERE m.session=? AND m.role='bot'
+            JOIN messages m ON m.thread_id=t.id WHERE m.session=? AND m.role=?
             AND m.msg_id IN (SELECT value FROM json_each(?)) AND t.owner=?""",
-            (session, json.dumps(list(quote_ids)), owner)).fetchall()
+            (session, "member_question" if member_thread else "bot", json.dumps(list(quote_ids)), owner)).fetchall()
         # Never silently route a multi-thread quote to the only still-waiting thread.
         if len(matches) != 1:
             return None
         t = matches[0]
+        if member_thread and (t["id"] != member_thread or t["status"] != "awaiting_clarification"):
+            return None
         if t["job_id"] or (authorize is not None and not authorize(dict(t))):
             return None
         turn = db.execute("SELECT * FROM clarification_turn WHERE thread_id=?", (t["id"],)).fetchone()

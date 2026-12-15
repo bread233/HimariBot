@@ -27,6 +27,19 @@ def validate_image_request_authorization(runtime: Any, target: Any, *, thread: A
     config = getattr(info, "additional_config", None) or {}
     self_id = str(config.get("bot_self_id") or getattr(target, "bot_self_id", "") or "").strip()
     targets = {str(value).strip() for value in (config.get("at_targets") or ()) if str(value).strip()}
+    owner = getattr(runtime, "current_request", None)
+    plan = getattr(owner, "member_plan", None)
+    question = getattr(plan, "confirmation", None)
+    if question and getattr(owner, "request_kind", None) == "Image":
+        from .builtin_tool.group_member import current_bot
+        root = question.root
+        return bool(thread and current_bot(runtime, owner) and plan.profiled
+                    and owner.anchor_message is target and owner.image_thread_id == thread["id"]
+                    and thread["root"] == str(root.message_id) and thread["owner"] == owner.user_id
+                    and thread.get("latest_reply") == owner.source_message_id
+                    and thread["status"] in {"planning", "searching"} and not thread.get("job_id")
+                    and root.session_id == runtime.session_id and str(root.bot_self_id) == self_id
+                    and self_id in root.message_info.additional_config.get("at_targets", ()))
     # A real @ to this bot is sufficient; @ to someone else is never sufficient.
     if self_id and self_id in targets:
         return True

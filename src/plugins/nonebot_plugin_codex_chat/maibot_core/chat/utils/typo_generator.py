@@ -72,6 +72,7 @@ class ChineseTypoGenerator:
         normalized_freq = {char: freq / max_freq * 1000 for char, freq in char_freq.items()}
 
         # 保存到缓存文件
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
         with open(cache_file, "w", encoding="utf-8") as f:
             json.dump(normalized_freq, f, ensure_ascii=False, indent=2)
 
