@@ -21,11 +21,13 @@ SEARCH = "search_group_member"
 PROFILE = "get_group_member_profile"
 MENTION = "mention_group_member"
 TOOLS = {
-    SEARCH: ("query", "按本群已确认别名、群名片或昵称查找成员。"),
-    PROFILE: ("user_id", "按 QQ 核实当前群成员及其公开群资料。"),
+    SEARCH: ("query", "按本群别名、名片、昵称或可信角色查找成员。"),
+    PROFILE: ("user_id", "按 QQ 核实当前群成员的昵称、群名片、群职位及与机器人的身份关系。"),
     MENTION: ("user_id", "在本次回复中登记已核实的群成员，不单独发送消息。"),
 }
 MAX_CANDIDATES = 5
+GROUP_OWNER = "group_owner"
+BOT_OWNER = "bot_owner"
 
 
 @dataclass
@@ -43,6 +45,7 @@ class MemberPlan:
     receipt: str = ""
     profile: dict | None = None
     image: bool = False
+    member_role: str = ""
 
 
 def get_tool_spec(name):
@@ -65,9 +68,15 @@ def parse_plan(request, data):
     extra = info.additional_config or {}
     bot_id = str(extra.get("bot_self_id") or "")
     group_id = str(getattr(getattr(info, "group_info", None), "group_id", "") or "")
-    if (not isinstance(data, dict) or set(data) != {"member", "mention"}
-            or not isinstance(data["member"], str) or type(data["mention"]) is not bool
+    if (not isinstance(data, dict) or type(data.get("mention")) is not bool
             or not valid_onebot_id(bot_id) or not valid_onebot_id(group_id)):
+        return None
+    if set(data) == {"member_role", "mention"}:
+        role = data["member_role"]
+        if role in (GROUP_OWNER, BOT_OWNER):
+            return MemberPlan(role, data["mention"], bot_id, group_id, member_role=role)
+        return None
+    if set(data) != {"member", "mention"} or not isinstance(data["member"], str):
         return None
     query = data["member"].strip()
     if not query and data["mention"]:
@@ -122,13 +131,18 @@ def current_bot(runtime, request):
     return bound_group_bot(request.source_message_id, plan.bot_id, plan.group_id)
 
 
-def _profile(member):
+def _profile(member, bot_id):
     from src.plugins.nonebot_plugin_codex_chat import plugin_config
 
     qq = str(member["user_id"])
-    return dict(user_id=qq, card=str(member.get("card") or "")[:64],
-                nickname=str(member.get("nickname") or "")[:64], role=member["role"],
-                is_bot_owner=qq == str(plugin_config.codex_chat_owner_qq))
+    profile = dict(user_id=qq, card=str(member.get("card") or "")[:64],
+                   nickname=str(member.get("nickname") or "")[:64], role=member["role"],
+                   is_current_bot=qq == bot_id, is_bot_owner=qq == str(plugin_config.codex_chat_owner_qq))
+    for field in ("title", "level"):
+        value = member.get(field)
+        if type(value) in (str, int) and str(value).strip():
+            profile[field] = str(value).strip()[:64]
+    return profile
 
 
 def _rank(member, key):
@@ -141,7 +155,36 @@ def _rank(member, key):
     return None
 
 
+async def _search_role(bot, plan):
+    from src.plugins.nonebot_plugin_codex_chat import plugin_config
+
+    from src.plugins.nonebot_plugin_codex_chat.group_identity import verified_group_owner
+
+    if plan.member_role == BOT_OWNER:
+        owner_qq = str(plugin_config.codex_chat_owner_qq or "")
+        if not valid_onebot_id(owner_qq):
+            return {"status": "not_configured", "candidates": []}
+        member = await verified_group_member(bot, plan.group_id, owner_qq)
+    else:
+        member = await verified_group_owner(bot, plan.group_id)
+    if not member or not _matches_role(member, plan.member_role):
+        return {"status": "unverified", "candidates": []}
+    plan.selected = str(member["user_id"])
+    return {"status": "unique", "candidates": [_profile(member, plan.bot_id)]}
+
+
+def _matches_role(member, role):
+    if role == GROUP_OWNER:
+        return member["role"] == "owner"
+    if role == BOT_OWNER:
+        from src.plugins.nonebot_plugin_codex_chat import plugin_config
+        return str(member["user_id"]) == str(plugin_config.codex_chat_owner_qq)
+    return True
+
+
 async def _search(bot, plan):
+    if plan.member_role:
+        return await _search_role(bot, plan)
     alias = await asyncio.to_thread(
         group_alias_store.resolve_group_alias, "onebot.v11", plan.bot_id, plan.group_id, plan.query,
     )
@@ -172,7 +215,7 @@ async def _search(bot, plan):
         rank, person_id = hits[qq]
         if not member or (not person_id and _rank(member, key) != rank):
             continue
-        candidates.append(_profile(member))
+        candidates.append(_profile(member, plan.bot_id))
         # 不能因为截断、退群或部分查询失败，把歧义变成唯一匹配。
         if len(hits) == 1 and alias["status"] != "ambiguous" and rank < 2:
             plan.selected = qq
@@ -206,13 +249,15 @@ async def handle_tool(tool_ctx, invocation, context=None):
                 result = await _search(bot, plan)
             else:
                 qq = args["user_id"]
-                if (not valid_onebot_id(qq) or qq == plan.bot_id or qq != (plan.selected or plan.query)
+                allow_self_profile = bool(plan.member_role and name == PROFILE)
+                if (not valid_onebot_id(qq) or (qq == plan.bot_id and not allow_self_profile)
+                        or qq != (plan.selected or plan.query)
                         or (name == MENTION and not (request.request_kind == "Direct" and plan.mention and plan.profiled))):
                     return tool_ctx.build_failure_result(name, "未唯一确认目标群成员。")
                 member = await verified_group_member(bot, plan.group_id, qq)
-                if not member:
-                    return tool_ctx.build_failure_result(name, "无法核实当前群成员。")
-                result = _profile(member)
+                if not member or not _matches_role(member, plan.member_role):
+                    return tool_ctx.build_failure_result(name, "无法核实当前群成员或职位。")
+                result = _profile(member, plan.bot_id)
                 if current_bot(runtime, request) is not bot:
                     return tool_ctx.build_failure_result(name, "群聊路由已失效。")
                 if name == PROFILE:

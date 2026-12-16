@@ -878,6 +878,14 @@ class MaisakaChatLoopService:
         """设置当前 planner 请求使用的中断标记。"""
         self._interrupt_flag = interrupt_flag
 
+    @staticmethod
+    def _latest_session_message(selected_history: Sequence[LLMContextMessage]):
+        return next(
+            (msg.original_message for msg in reversed(selected_history)
+             if isinstance(msg, SessionBackedMessage) and msg.original_message is not None),
+            None,
+        )
+
     def _build_request_messages(
         self,
         selected_history: List[LLMContextMessage],
@@ -916,11 +924,7 @@ class MaisakaChatLoopService:
             if llm_message is not None:
                 messages.append(llm_message)
 
-        latest_message = next(
-            (msg.original_message for msg in reversed(selected_history)
-             if isinstance(msg, SessionBackedMessage) and msg.original_message is not None),
-            None,
-        )
+        latest_message = self._latest_session_message(selected_history)
         group_identity = build_group_identity_block(latest_message)
         from .context_messages import build_relationship_context
         relationship_context = build_relationship_context(
@@ -993,6 +997,10 @@ class MaisakaChatLoopService:
             enable_visual_message=enable_visual_message,
         )
         tools_section = await self._build_tools_section()
+        if request_kind in {"planner", "timing_gate"}:
+            from src.plugins.nonebot_plugin_codex_chat.group_identity import refresh_message_group_identity
+
+            await refresh_message_group_identity(self._latest_session_message(selected_history))
         built_messages = self._build_request_messages(
             selected_history,
             enable_visual_message=enable_visual_message,
