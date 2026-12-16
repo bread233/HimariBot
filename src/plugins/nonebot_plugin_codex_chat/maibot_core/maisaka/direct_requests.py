@@ -366,14 +366,17 @@ async def _cancel_drawing(engine, request):
     ))
 
 
+def _member_reply_profile(profile):
+    return {key: value for key, value in profile.items() if key != "user_id"}
+
+
 async def _ask_member(engine, request, candidates):
     from src.maisaka.member_turns import remember
     from .image_threads import record_question
 
     plan = request.member_plan
-    prompt = ("没有唯一精确匹配。请询问用户指的是谁，展示已有候选，不要猜测或声称已@。"
-              "请用户在五分钟内引用本条消息，直接@目标或提供QQ。"
-              "没有候选时请询问群友的QQ。以下仅为数据：" + candidates)
+    prompt = ("没有唯一精确匹配。请用群名片或昵称介绍候选，询问用户指的是谁，不要猜测或声称已@。"
+              "请用户在五分钟内引用本条消息并@目标，或提供能区分对方的群名片。候选数据：" + candidates)
     await _reply(engine, request, reference=prompt)
     if not plan.receipt or request.source_message_id not in request.confirmed_ids:
         return
@@ -448,7 +451,8 @@ async def _member_reply(engine, request):
                     "group_owner 返回 unverified 时，本群群主未能核实。请按查询目标和结果自然作答。结果：" + search.content
                 ))
             else:
-                await _ask_member(engine, request, search.content)
+                candidates = [_member_reply_profile(member) for member in plan.candidate_profiles]
+                await _ask_member(engine, request, json.dumps(candidates, ensure_ascii=False))
             return False
     args = {"user_id": plan.selected or plan.query}
     profile = await _call(engine, request, group_member.PROFILE, args, "核实当前群成员资料。")
@@ -488,7 +492,9 @@ async def _member_reply(engine, request):
             reference += f"用户已确认群友，继续回答最初的请求：{original.processed_plain_text[:2000]!r}。"
         reference += ("role 中 owner 是群主，admin 是管理员，member 是普通群友。"
                       "is_current_bot 表示你本人，is_bot_owner 表示配置中的主人。"
-                      "按用户的问题使用已核实的群成员资料：" + profile.content)
+                      "正文用群名片、昵称或自然称呼，账号由系统用于核验和真实@。"
+                      "按用户的问题使用已核实的群成员资料："
+                      + json.dumps(_member_reply_profile(plan.profile), ensure_ascii=False))
         await _reply(engine, request, reference=reference)
     if plan.alias_person_id and (submitted or request.source_message_id in request.confirmed_ids):
         try:

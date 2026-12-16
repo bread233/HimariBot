@@ -1,5 +1,6 @@
 """reply 内置工具。"""
 
+import re
 import time
 from typing import Any, Optional
 
@@ -271,13 +272,30 @@ async def handle_tool(
         components = flatten_message_components(reply_sequences)
         clean = [part for part in components if getattr(part, "format_name", "") != "at"]
         if plan or len(clean) != len(components):
+            # 群成员账号只用于核验和真实 @，不随回复正文发送。
+            if plan:
+                member_ids = set(plan.candidates)
+                if plan.profiled and plan.selected:
+                    member_ids.add(plan.selected)
+                if member_ids:
+                    accounts = "|".join(re.escape(qq) for qq in sorted(member_ids))
+                    pattern = re.compile(
+                        rf"(?<!\d)(?:[@＠]\s*|QQ(?:号码|号)?\s*[:：]?\s*)?(?:{accounts})(?!\d)", re.I,
+                    )
+                    for part in clean:
+                        if isinstance(part, TextComponent):
+                            part.text = pattern.sub("这位群友", part.text)
             if not any(isinstance(part, TextComponent) and part.text.strip() for part in clean):
                 return tool_ctx.build_failure_result(invocation.tool_name, "缺少回复正文。")
             mentions = owner.group_mention_user_ids
             if mentions:
                 if not plan or not plan.profiled or not plan.mention or mentions != {plan.selected}:
                     return tool_ctx.build_failure_result(invocation.tool_name, "未核实本次提及对象。")
-                clean.insert(0, AtComponent(plan.selected))
+                profile = plan.profile or {}
+                display_name = profile.get("card") or profile.get("nickname") or "群友"
+                clean.insert(0, AtComponent(
+                    plan.selected, target_user_nickname="群友" if plan.selected in display_name else display_name,
+                ))
             sanitized = True
             reply_sequences = [MessageSequence(clean)]
     reply_segments = [build_visible_text_from_sequence(sequence) for sequence in reply_sequences]
