@@ -900,6 +900,9 @@ class BaseMaisakaReplyGenerator:
                 str(before_request_kwargs.get("extra_prompt") or ""),
             )
 
+            from src.plugins.nonebot_plugin_codex_chat.group_identity import refresh_message_group_identity
+
+            await refresh_message_group_identity(reply_message)
             prompt_started_at = time.perf_counter()
             try:
                 request_messages = self._build_request_messages(

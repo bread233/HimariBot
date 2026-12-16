@@ -828,14 +828,9 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
         task.add_done_callback(_affinity_tasks.discard)
 
     sender = getattr(event, "sender", None)
-    sender_role = bot_role = None
+    sender_role = None
     if isinstance(event, GroupMessageEvent):
-        sender_role = str(getattr(sender, 'role', '') or '') or None
-        try:
-            bot_member = await bot.get_group_member_info(group_id=int(event.group_id), user_id=int(bot.self_id))
-            bot_role = str(bot_member.get('role') or '') or None
-        except Exception as exc:
-            logger.warning(f'codex_chat_bot_role_unavailable group_id={event.group_id} error={exc}')
+        sender_role = str(getattr(sender, "role", "") or "") or None
     received_at = time.time()
     event_timestamp_epoch, event_timestamp_source, timestamp_fallback_reason = normalize_unix_timestamp(
         getattr(event, "time", None),
@@ -860,7 +855,6 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
         raw_event=event,
         bot_self_id=bot_self_id,
         sender_role=sender_role,
-        bot_role=bot_role,
         sender_is_owner=plugin_config.codex_chat_owner_qq is not None and str(event.user_id) == str(plugin_config.codex_chat_owner_qq),
         at_targets=sorted(at_targets),
         at_bot=at_bot,
