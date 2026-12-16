@@ -66,14 +66,16 @@ async def _classify_intent(request):
     source_text = (request.anchor_message.processed_plain_text or "").strip()
     group = getattr(request.anchor_message.message_info, "group_info", None)
     instructions = _INTENT_INSTRUCTIONS.format(
-        output_rule="依据下方定义选择一种结构化操作，普通聊天返回 reply。" if group else "只返回一个英文单词 image 或 reply。",
+        output_rule="按下方规则选择一个操作。只有无需下方操作的普通聊天才返回 reply。" if group else "只返回一个英文单词 image 或 reply。",
     )
     if group:
         instructions += (
             '根据用户本轮意图和上下文判断是否需要查询本群群友、查询资料或通知对方。需要时输出'
             '{"member":"单个名字、别名或QQ","mention":true}。问某位群友是谁或查身份也需要调用查询，即使聊天里提过，mention 为 false。'
-            '询问或通知本群群主时用{"member_role":"group_owner","mention":false}，问机器人配置的主人时用 bot_owner。'
-            '群主与机器人主人是两种目标。mention 仅记录初步意图，查到成员后再决定是否实际@。职位查询请使用 member_role。'
+            '询问本群群主身份时输出 {"member_role":"group_owner","mention":false}。'
+            '询问机器人的主人或管理者是谁、确认某人是否是机器人的主人时，输出 {"member_role":"bot_owner","mention":false}。'
+            '这两类身份问题都要先查询，即使用口语询问，或当前上下文没有对应人员，也不能按普通聊天返回 reply。'
+            '群主与机器人主人是两种目标。用户要求通知角色对应的人时，mention 可为 true，查到成员后再判断是否实际@。'
             '目标可以来自本轮正文、被@的群友，或下方经确认的机器人引用原文。'
             '用户指向上一条回复中的人物时，用其中对应的名字作为查询词。'
             '若明确想让你通知一位群友却未提供对象，使用空的 member 发起追问。'
@@ -440,8 +442,10 @@ async def _member_reply(engine, request):
         if not plan.selected:
             if plan.member_role:
                 await _reply(engine, request, reference=(
-                    "身份查询结果如下。not_configured 表示未配置机器人主人；"
-                    "unverified 表示本群无法核实对应人员。请据实回答。结果：" + search.content
+                    f"查询的身份是 {plan.member_role}。"
+                    "not_configured 表示当前进程未读取到主人 QQ 配置。"
+                    "bot_owner 返回 unverified 时，主人已配置，但其本群资料未能核实。"
+                    "group_owner 返回 unverified 时，本群群主未能核实。请按查询目标和结果自然作答。结果：" + search.content
                 ))
             else:
                 await _ask_member(engine, request, search.content)
