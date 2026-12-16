@@ -79,30 +79,16 @@ class Router:
         mid = str(message.message_id)
         if self.registry.seen(mid):
             return False
+        quoted_bot_reply = False
         if self.runtime is not None and classify_explicit:
-            from src.maisaka.member_turns import claim
-            confirmation = claim(message)
-            if confirmation:
-                from .builtin_tool.group_member import MemberPlan
-                question, qq = confirmation
-                tid = question.image_thread_id
-                if tid:
-                    try:
-                        thread = accept_quoted_reply(
-                            question.session, question.sender, [question.receipt], mid, f"确认群友 QQ {qq}",
-                            member_thread=tid, authorize=lambda t: t["root"] == str(question.root.message_id),
-                        )
-                    except (sqlite3.Error, OSError, ValueError):
-                        logging.getLogger(__name__).exception("member_image_thread_claim_failed")
-                        return False
-                    if not thread:
-                        return False
-                if not self.registry.reserve(message, "Image" if tid else "Direct", thread_id=tid):
+            from src.maisaka.member_turns import question_for, trusted_reply_text
+            question = question_for(message)
+            if question:
+                if not self.registry.reserve(message, "Direct"):
                     return False
-                request = self.registry.pending[mid]
-                request.member_plan = MemberPlan(question.alias, question.mention, question.bot_id,
-                                                 question.group_id, selected=qq, confirmation=question, image=bool(tid))
+                self.registry.pending[mid].member_question = question
                 return True
+            quoted_bot_reply = bool(trusted_reply_text(message))
         quotes = set(reply_target_ids(message))
         new_image = self.new_image_pattern and self.new_image_pattern.search(message.processed_plain_text or "")
         unavailable = False
@@ -122,7 +108,9 @@ class Router:
             else:
                 if thread:
                     return self.registry.reserve(message, "Image", thread_id=thread["id"])
-        if not (getattr(message, "is_at", False) or
+        if quoted_bot_reply:
+            message.is_mentioned = True
+        if not (quoted_bot_reply or getattr(message, "is_at", False) or
                 (mention_required and is_direct_reply_target(message))):
             self.registry.remember(mid, image_unavailable=unavailable)
             return True

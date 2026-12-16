@@ -109,7 +109,8 @@ def evaluate_runtime_target(runtime: Any, target_message: Any, max_age_seconds: 
         if mid not in owner.active_reply_request_ids and (
                 owner.active_reply_request_ids or is_direct_reply_target(target_message)):
             return ReplyTargetGuardResult(False, "different_request", 0.0, is_direct_reply_target(target_message))
-    continuation = bool(owner and owner.request_kind == "Image" and owner.image_thread_id
+    confirmed_member = getattr(getattr(owner, "member_plan", None), "confirmation", None)
+    continuation = bool(owner and (confirmed_member or (owner.request_kind == "Image" and owner.image_thread_id))
                         and mid == owner.source_message_id and mid in owner.active_reply_request_ids)
     return evaluate_reply_target(
         target_message,

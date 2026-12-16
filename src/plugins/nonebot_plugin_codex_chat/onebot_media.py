@@ -489,6 +489,9 @@ async def convert_onebot_segments_to_maibot_components(
             ).strip()
             if target_message_id:
                 reply_component = ReplyComponent(target_message_id=target_message_id)
+                if bot is not None and self_id and group_id:
+                    from src.maisaka.member_turns import group_reply_text
+                    reply_component.verified_bot_text = group_reply_text(self_id, group_id, target_message_id)
                 components.append(reply_component)
                 append_plain(f"[回复:{target_message_id}]")
 
@@ -507,6 +510,14 @@ async def convert_onebot_segments_to_maibot_components(
 
                         if reply_message is not None:
                             original_segments = normalize_onebot_segments(reply_message)
+                            if (self_id and group_id and reply_user_id == self_id
+                                    and str(reply_payload.get("message_id")) == target_message_id
+                                    and str(reply_payload.get("group_id")) == group_id
+                                    and reply_payload.get("message_type") == "group"):
+                                reply_component.verified_bot_text = "".join(
+                                    str(seg["data"].get("text") or "") for seg in original_segments
+                                    if seg["type"] == "text"
+                                )[:2000]
                             quoted_types = {segment["type"].strip().lower() for segment in original_segments}
                             reply_component.target_is_text_only = (
                                 isinstance(reply_message, (list, tuple))

@@ -13,7 +13,7 @@ from src.common.database import group_alias_store
 from src.core.tooling import ToolSpec
 from src.plugins.nonebot_plugin_codex_chat.onebot_reply import valid_onebot_id, verified_group_member
 
-from src.maisaka.member_turns import Question, own_text
+from src.maisaka.member_turns import Question, own_text, trusted_reply_text
 from ..reply_target_guard import is_active_direct_reply_target
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,7 @@ class MemberPlan:
     profiled: bool = False
     alias_person_id: str = ""
     candidates: tuple[str, ...] = ()
+    candidate_profiles: tuple[dict, ...] = ()
     confirmation: Question | None = None
     receipt: str = ""
     profile: dict | None = None
@@ -74,8 +75,8 @@ def parse_plan(request, data):
     key = _normalized(query)
     if not key or len(query) > 64 or key.lstrip("@") in {"all", "全体", "所有人", "全体成员"}:
         return None
-    # processed_plain_text 也可能含引用正文，不能用被引用的指令授权 QQ。
-    body = own_text(anchor)
+    # 只从本轮正文与经核验的本群机器人回复提取查询词。
+    body = own_text(anchor) + "\n" + trusted_reply_text(anchor)
     if key.isdecimal():
         if (not valid_onebot_id(query) or query == bot_id
                 or (query not in extra.get("at_others", ())
@@ -113,8 +114,10 @@ def current_bot(runtime, request):
         if ((question.session, question.sender, question.bot_id, question.group_id, question.image_thread_id)
                 != (request.session_id, request.user_id, plan.bot_id, plan.group_id, request.image_thread_id)):
             return None
-    elif (request.direct_anchor is not anchor or not is_active_direct_reply_target(runtime, anchor)
-          or extra.get("at_bot") is not True or plan.bot_id not in extra.get("at_targets", ())):
+    elif not trusted_reply_text(anchor) and (
+        request.direct_anchor is not anchor or not is_active_direct_reply_target(runtime, anchor)
+        or extra.get("at_bot") is not True or plan.bot_id not in extra.get("at_targets", ())
+    ):
         return None
     return bound_group_bot(request.source_message_id, plan.bot_id, plan.group_id)
 
@@ -175,6 +178,7 @@ async def _search(bot, plan):
             plan.selected = qq
             plan.alias_person_id = person_id
     plan.candidates = tuple(row["user_id"] for row in candidates)
+    plan.candidate_profiles = tuple(candidates)
     status = "unique" if plan.selected else "ambiguous" if candidates else "not_found"
     return dict(status=status, candidates=candidates)
 

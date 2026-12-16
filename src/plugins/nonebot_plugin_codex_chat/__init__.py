@@ -532,6 +532,10 @@ async def _codex_chat_host_send_interceptor(
     if api_response is None:
         return False
     onebot_message_id = receipt_message_id(api_response)
+    if is_group:
+        from src.maisaka.member_turns import remember_group_reply
+        text = "".join(segment.data["text"] for segment in onebot_msg if segment.type == "text")
+        remember_group_reply(bot_self_id, target_id, onebot_message_id, text)
 
     synthetic_message: Any
     try:
@@ -734,11 +738,11 @@ async def _handle(event: MessageEvent, bot: Bot, message=EventMessage()):
             await observe(bot, event, raw_message_for_addressing)
 
     if isinstance(event, GroupMessageEvent) and at_others and not at_bot:
-        from src.maisaka.member_turns import match
+        from src.maisaka.member_turns import find_question, group_reply_text
         quotes = {str(s.data.get("id")) for s in raw_message_for_addressing if s.type == "reply"}
-        confirmation = match(bot_self_id, str(event.group_id), str(event.user_id), quotes,
-                             at_targets, raw_message_for_addressing.extract_plain_text())
-        if not confirmation:
+        group_id = str(event.group_id)
+        quoted_bot = len(quotes) == 1 and group_reply_text(bot_self_id, group_id, next(iter(quotes)))
+        if not quoted_bot and not find_question(bot_self_id, group_id, str(event.user_id), quotes):
             logger.info(
                 f"codex_chat_trigger_skip reason=addressed_to_other "
                 f"at_targets={sorted(at_targets)} bot_self_id={bot_self_id} "
