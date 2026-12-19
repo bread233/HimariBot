@@ -50,6 +50,8 @@ class RequestContext:
     last_reasoning_content: str = ""
     active_reply_request_ids: set[str] = field(default_factory=set)
     web_search_queries: set[str] = field(default_factory=set)
+    direct_search_query: str = ""
+    search_draft_pending: bool = False
     pending_image_failure_ids: set[str] = field(default_factory=set)
     image_validation_failures: set[tuple] = field(default_factory=set)
     image_gate_override_count: int = 0
@@ -90,6 +92,8 @@ class RequestContext:
         self.pending_image_failure_ids.clear()
         self.image_validation_failures.clear()
         self.web_search_queries.clear()
+        self.direct_search_query = ""
+        self.search_draft_pending = False
         self.group_mention_user_ids.clear()
         self.member_plan = None
         self.member_question = None
