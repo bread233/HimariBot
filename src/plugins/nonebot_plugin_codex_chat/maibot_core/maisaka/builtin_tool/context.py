@@ -387,6 +387,12 @@ class BuiltinToolRuntimeContext:
         if not normalized_text.strip():
             return
 
+        # 保留检索答复中的排名、标点和来源，避免闲聊分句超限后被随机短句替换。
+        request = getattr(self.runtime, "current_request", None)
+        if getattr(request, "direct_search_query", ""):
+            components.append(TextComponent(normalized_text))
+            return
+
         for segment in self._post_process_reply_text_chunk(normalized_text):
             normalized_segment = segment.strip()
             if not normalized_segment:
