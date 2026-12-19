@@ -262,16 +262,30 @@ async def handle_tool(
             metadata=reply_metadata,
         )
 
-    reply_sequences = await tool_ctx.post_process_reply_message_sequences_async(reply_text)
     owner = getattr(tool_ctx.runtime, "current_request", None)
     plan = getattr(owner, "member_plan", None)
+    if (getattr(owner, "request_kind", None) == "Direct" and not plan
+            and target_message_id == getattr(owner, "source_message_id", None)
+            and (not reference_info or getattr(owner, "direct_search_query", ""))):
+        from ..direct_requests import DirectRequestFailed, search_draft_pending
+
+        try:
+            owner.search_draft_pending = await search_draft_pending(owner, reply_text)
+        except DirectRequestFailed as exc:
+            return tool_ctx.build_failure_result(invocation.tool_name, str(exc))
+        if owner.search_draft_pending:
+            logger.info(f"direct_search_draft_held msg_id={target_message_id}")
+            return tool_ctx.build_failure_result(invocation.tool_name, "草稿仅承诺查询，等待检索结果后再答复。")
+
+    reply_sequences = await tool_ctx.post_process_reply_message_sequences_async(reply_text)
     sanitized = False
     if ((plan or getattr(owner, "request_kind", None) == "Direct")
             and tool_ctx.runtime.chat_stream.platform == HOST_PLATFORM_ONEBOT_V11):
         # Direct 的模型格式化输出不能自行授权 user_id、历史消息或同名群友。
         components = flatten_message_components(reply_sequences)
         clean = [part for part in components if getattr(part, "format_name", "") != "at"]
-        if plan or len(clean) != len(components):
+        formatted_search = getattr(owner, "direct_search_query", "") and "<text>" in reply_text.lower()
+        if plan or formatted_search or len(clean) != len(components):
             # 群成员账号只用于核验和真实 @，不随回复正文发送。
             if plan:
                 member_ids = set(plan.candidates)
