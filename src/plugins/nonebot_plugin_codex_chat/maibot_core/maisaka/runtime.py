@@ -56,9 +56,7 @@ from .display.prompt_cli_renderer import PromptCLIVisualizer
 from .display.stage_status_board import remove_stage_status, update_stage_status
 from .history_utils import drop_leading_orphan_tool_results
 from .monitor_events import emit_message_sent, emit_session_start
-from .reasoning_engine import (
-    MaisakaReasoningEngine, _IMAGE_REQUEST_PATTERN, _IMAGE_CANCEL_PATTERN, _IMAGE_NEW_REQUEST_PATTERN,
-)
+from .reasoning_engine import MaisakaReasoningEngine
 from .image_task_state import claim_image_resume, image_resume_claimed, load_image_task, update_image_task, user_id as image_task_user_id
 from .image_threads import expire_due_threads, claim_timeout_notice, complete_timeout_notice
 from .reply_target_guard import evaluate_reply_target
@@ -133,7 +131,7 @@ class MaisakaHeartFlowChatting:
         self._force_next_timing_reason = ""
         self._answered_msg_ids: set[str] = set()  # Session deduplication survives request cleanup.
         self.requests = RequestRegistry(session_id)
-        self.router = Router(self.requests, _IMAGE_REQUEST_PATTERN, self, _IMAGE_NEW_REQUEST_PATTERN)
+        self.router = Router(self.requests, runtime=self)
         self._planner_interrupt_flag: Optional[asyncio.Event] = None
         self._planner_interrupt_requested = False
         self._planner_interrupt_consecutive_count = 0
@@ -254,6 +252,10 @@ class MaisakaHeartFlowChatting:
         self._running = True
         self._image_thread_timeout_task = asyncio.create_task(self._scan_image_thread_timeouts())
         self._ensure_background_tasks_running()
+        if self.chat_stream.platform == "onebot.v11":
+            # Messages received during startup still need an independent routing decision.
+            for request in tuple(self.requests.pending.values()):
+                self.router.dispatch_direct(request.anchor_message)
         self._schedule_message_turn()
         self._schedule_image_resume()
         self._update_stage_status("空闲", "等待消息触发")
@@ -1461,8 +1463,8 @@ class MaisakaHeartFlowChatting:
                     or msg_id in self._answered_msg_ids or image_resume_claimed(self.session_id, uid, msg_id)):
                 continue
             text = " ".join(str(getattr(p, "text", "") or "") for p in getattr(message.raw_message, "components", ())).strip()
-            if (not _IMAGE_REQUEST_PATTERN.search(text) or _IMAGE_CANCEL_PATTERN.search(text)
-                    or text[:2000] != task.get("original_request")):
+            if (text[:2000] != task.get("original_request") or task.get("session_id") != self.session_id
+                    or task.get("user_id") != uid):
                 continue
             try:
                 if time.time() - float(task["created_at"]) > 600:
@@ -1513,7 +1515,7 @@ class MaisakaHeartFlowChatting:
         if router and self.chat_stream.platform == "onebot.v11":
             uid = image_task_user_id(candidate)
             mid = str(candidate.message_id)
-            if claim_image_resume(self.session_id, uid, mid):
+            if router.can_resume_image(mid, uid) and claim_image_resume(self.session_id, uid, mid):
                 router.submit_direct(RequestContext(self.session_id, mid, uid, "Image", candidate, candidate,
                                                     active_reply_request_ids={mid}))
             return

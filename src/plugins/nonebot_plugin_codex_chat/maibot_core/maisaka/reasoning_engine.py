@@ -70,7 +70,7 @@ from .person_profile_injector import build_person_profile_injection_messages
 from .planner_message_utils import build_planner_user_prefix_from_session_message
 from .visual_mode_utils import resolve_enable_visual_planner
 from src.plugins.nonebot_plugin_codex_chat.image_generation import get_image_job_status, image_request_claimed
-from .image_task_state import cancel_image_task, claim_image_resume, load_image_task, start_image_task, update_image_task
+from .image_task_state import claim_image_resume, load_image_task, start_image_task, update_image_task
 from .image_authorization import validate_image_request_authorization
 from .image_threads import (
     attach_message as attach_image_thread_message,
@@ -87,7 +87,6 @@ from .image_clarification import (
     pending_clarification_for_message,
     save_image_clarification,
     _user_id as clarification_user_id,
-    _CANCEL as image_cancel_pattern,
 )
 
 if TYPE_CHECKING:
@@ -299,29 +298,7 @@ class MaisakaReasoningEngine:
             msg_id = str(getattr(message, "message_id", "") or "")
             if msg_id not in self._runtime._active_reply_request_ids:
                 continue
-            request = getattr(self._runtime, "current_request", None)
-            if getattr(request, "image_unavailable", False):
-                continue
-            owned_drawing = (
-                getattr(request, "request_kind", None) == "Image"
-                and request.source_message_id == msg_id
-            )
             uid = clarification_user_id(message)
-            try:
-                content = getattr(message, "processed_plain_text", "") or ""
-                # Quoted supplements were authenticated and persisted on receipt.
-                # Never consume the same reply again when Planner later dequeues it.
-                if not getattr(request, "image_thread_id", None):
-                    if not validate_image_request_authorization(self._runtime, message, thread=None):
-                        continue
-                    if (owned_drawing or _IMAGE_NEW_REQUEST_PATTERN.search(content)
-                            or (not image_reply_target_ids(message) and _IMAGE_REQUEST_PATTERN.search(content))):
-                        create_image_thread(self._runtime.session_id, uid, msg_id)
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                if request is not None:
-                    request.image_unavailable = True
-                logger.warning(f"{self._runtime.log_prefix} image_thread_route_failed msg_id={msg_id} error={exc}")
-                continue
             task = load_image_task(self._runtime.session_id, uid)
             if task and task.get("status") in {"generating", "sending"} and task.get("submitted_msg_id"):
                 job = get_image_job_status(self._runtime.session_id, str(task["submitted_msg_id"]))
@@ -334,23 +311,25 @@ class MaisakaReasoningEngine:
                     }.get(job.get("status"))
                     if next_status:
                         update_image_task(self._runtime.session_id, uid, next_status, expected_job_id=task["job_id"])
-            content = " ".join(
-                str(getattr(part, "text", "") or "")
-                for part in (getattr(getattr(message, "raw_message", None), "components", ()) or ())
-                if isinstance(getattr(part, "text", None), str)
-            )
-            if image_cancel_pattern.search(content):
-                if getattr(request, "request_kind", None) == "Social":
-                    continue
-                if cancel_image_task(self._runtime.session_id, uid):
-                    clear_image_clarification(self._runtime.session_id, uid)
-                    logger.info(f"{self._runtime.log_prefix} image_task_cancelled user_id={uid}")
-            elif ((owned_drawing or _IMAGE_REQUEST_PATTERN.search(content))
-                  and not image_request_claimed(self._runtime.session_id, msg_id)):
+            request = getattr(self._runtime, "current_request", None)
+            # Only an accepted image decision owns a task. Social batches can
+            # contain the same keywords and must not create or cancel any job.
+            if (getattr(request, "request_kind", None) != "Image" or request.source_message_id != msg_id
+                    or request.image_unavailable):
+                continue
+            try:
+                if not request.image_thread_id:
+                    if not validate_image_request_authorization(self._runtime, message, thread=None):
+                        continue
+                    create_image_thread(self._runtime.session_id, uid, msg_id)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                request.image_unavailable = True
+                logger.warning(f"{self._runtime.log_prefix} image_thread_route_failed msg_id={msg_id} error={exc}")
+                continue
+            if not image_request_claimed(self._runtime.session_id, msg_id):
                 stale = (task and task.get("status") in {"planning", "searching", "awaiting_clarification"}
                          and not task.get("job_id") and time.time() - float(task.get("updated_at", 0)) > 900)
-                explicit = re.search(r"(?:^|[，,。！？!?\s])(?:帮我|请|给我)?(?:画(?:一[张幅个]|个|张|幅)|绘制|生图)", content)
-                if stale and explicit and not pending_clarification_for_message(self._runtime, message):
+                if stale and not request.image_thread_id:
                     start_image_task(self._runtime.session_id, message, new_request=True)
                 else:
                     start_image_task(self._runtime.session_id, message)
@@ -510,6 +489,8 @@ class MaisakaReasoningEngine:
             profile_messages = []
         injected_messages.extend(profile_messages)
         owner = getattr(self._runtime, "current_request", None)
+        if getattr(self._runtime, "blocks_automatic_tool", lambda _: False)("generate_image"):
+            return injected_messages
         try:
             if getattr(owner, "image_unavailable", False):
                 return injected_messages + ["绘图记录暂不可用，请只使用文字回复，不要提交绘图任务。"]
@@ -532,7 +513,7 @@ class MaisakaReasoningEngine:
                 f" 原始描述、补充与追问：{details!r}。"
                 "用户回复有效时使用本轮 msg_id 继续；不能使用其他 Thread 的澄清记录。"
             )
-        pending = pending_clarification_for_message(self._runtime, anchor_message)
+        pending = None if routed_thread else pending_clarification_for_message(self._runtime, anchor_message)
         if routed_thread and routed_thread.get("job_id"):
             injected_messages.append("[绘图任务已提交] 当前 Thread 已有后台任务，不得再次调用 generate_image；正常处理新聊天。")
         if routed_thread or image_reply_target_ids(anchor_message):
@@ -720,6 +701,7 @@ class MaisakaReasoningEngine:
             ]
 
         if (selected_tool_call.func_name == "no_action" and self._image_gate_override_count < 1
+                and not getattr(self._runtime, "blocks_automatic_tool", lambda _: False)("generate_image")
                 and validate_image_request_authorization(
                     self._runtime, anchor_message,
                     thread=image_thread_for_message(self._runtime.session_id, str(anchor_message.message_id)),
@@ -2882,18 +2864,13 @@ class MaisakaReasoningEngine:
             if invocation.tool_name == "web_search":
                 query = " ".join(str(invocation.arguments.get("query") or "").split()).casefold()
                 seen_queries = self._runtime._active_web_search_queries
-                task = load_image_task(self._runtime.session_id, clarification_user_id(anchor_message))
+                owner = getattr(self._runtime, "current_request", None)
+                image_request = getattr(owner, "request_kind", None) == "Image"
+                task = load_image_task(self._runtime.session_id, clarification_user_id(anchor_message)) if image_request else None
                 category = str(invocation.arguments.get("category") or "general").casefold()
                 search_key = f"{category}:{query}"
-                image_request = bool(
-                    (pending_clarification_for_message(self._runtime, anchor_message)
-                     and (getattr(anchor_message, "is_at", False) or getattr(anchor_message, "is_mentioned", False)))
-                    or _IMAGE_REQUEST_PATTERN.search(anchor_message.processed_plain_text or "")
-                    or _unsubmitted_image_request_after_search(self._runtime, anchor_message, time.time())
-                    or (task and task.get("original_msg_id") == str(anchor_message.message_id)
-                        and task.get("status") in {"planning", "searching"}
-                        and str(anchor_message.message_id) in self._runtime._active_reply_request_ids)
-                )
+                if task and task.get("original_msg_id") != str(anchor_message.message_id):
+                    task = None
                 rejection = (
                     "相同关键词已搜索过，已有结果保存在工具历史中。"
                     if query and not image_request and search_key in seen_queries else
