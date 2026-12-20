@@ -118,6 +118,42 @@ def record_question(thread_id, session, owner, msg_ids, request, question, *, no
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
 
 
+def _matching_question(db, session, owner, quote_ids, now, authorize, member_thread=None):
+    matches = db.execute("""SELECT DISTINCT t.* FROM threads t
+        JOIN messages m ON m.thread_id=t.id WHERE m.session=? AND m.role=?
+        AND m.msg_id IN (SELECT value FROM json_each(?)) AND t.owner=?""",
+        (session, "member_question" if member_thread else "bot", json.dumps(list(quote_ids)), owner)).fetchall()
+    # Never silently route a multi-thread quote to the only still-waiting thread.
+    if len(matches) != 1:
+        return None
+    t = matches[0]
+    if member_thread and (t["id"] != member_thread or t["status"] != "awaiting_clarification"):
+        return None
+    if t["job_id"] or (authorize is not None and not authorize(dict(t))):
+        return None
+    turn = db.execute("SELECT * FROM clarification_turn WHERE thread_id=?", (t["id"],)).fetchone()
+    if turn and not quote_ids.issubset(json.loads(turn["question_ids"])):
+        return None
+    if t["status"] == "awaiting_clarification":
+        if t["deadline"] is None or t["deadline"] <= now:
+            return None
+    elif not (turn and turn["latest_reply"] and now < turn["accept_until"]
+              and t["status"] in {"planning", "searching"}):
+        return None
+    return dict(t, accept_until=turn["accept_until"] if turn else t["deadline"])
+
+
+def preview_quoted_reply(session, owner, quote_id, *, authorize):
+    """Read the eligible question without claiming it or stopping its deadline."""
+    with _connect(timeout=0.15) as db:
+        thread = _matching_question(db, session, owner, {quote_id}, time.time(), authorize)
+        if not thread:
+            return None
+        row = db.execute("SELECT request, question FROM thread_context WHERE thread_id=?",
+                         (thread["id"],)).fetchone()
+        return (thread["id"], row["request"][:1000] if row else "", row["question"][:500] if row else "")
+
+
 def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, authorize=None, member_thread=None):
     """Receipt and timeout compete under one SQLite write lock."""
     now = time.time() if now is None else float(now)
@@ -126,26 +162,8 @@ def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, au
         return None
     with _connect(timeout=0.15) as db:
         db.execute("BEGIN IMMEDIATE")
-        matches = db.execute("""SELECT DISTINCT t.* FROM threads t
-            JOIN messages m ON m.thread_id=t.id WHERE m.session=? AND m.role=?
-            AND m.msg_id IN (SELECT value FROM json_each(?)) AND t.owner=?""",
-            (session, "member_question" if member_thread else "bot", json.dumps(list(quote_ids)), owner)).fetchall()
-        # Never silently route a multi-thread quote to the only still-waiting thread.
-        if len(matches) != 1:
-            return None
-        t = matches[0]
-        if member_thread and (t["id"] != member_thread or t["status"] != "awaiting_clarification"):
-            return None
-        if t["job_id"] or (authorize is not None and not authorize(dict(t))):
-            return None
-        turn = db.execute("SELECT * FROM clarification_turn WHERE thread_id=?", (t["id"],)).fetchone()
-        if turn and not quote_ids.issubset(json.loads(turn["question_ids"])):
-            return None
-        if t["status"] == "awaiting_clarification":
-            if t["deadline"] is None or t["deadline"] <= now:
-                return None
-        elif not (turn and turn["latest_reply"] and now < turn["accept_until"]
-                  and t["status"] in {"planning", "searching"}):
+        t = _matching_question(db, session, owner, quote_ids, now, authorize, member_thread)
+        if not t:
             return None
         old = db.execute("SELECT thread_id,role FROM messages WHERE session=? AND msg_id=?",
                          (session, msg_id)).fetchone()
@@ -164,7 +182,7 @@ def accept_quoted_reply(session, owner, quote_ids, msg_id, text, *, now=None, au
         # Older databases have no turn record until the first accepted reply.
         db.execute("""INSERT INTO clarification_turn(thread_id, question_ids, latest_reply, accept_until)
                       VALUES (?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET latest_reply=excluded.latest_reply""",
-                   (t["id"], json.dumps(sorted(quote_ids)), msg_id, turn["accept_until"] if turn else t["deadline"]))
+                   (t["id"], json.dumps(sorted(quote_ids)), msg_id, t["accept_until"]))
         db.execute("UPDATE threads SET status='planning', deadline=NULL, version=version+1 WHERE id=?", (t["id"],))
         return _dict(db.execute("SELECT * FROM threads WHERE id=?", (t["id"],)).fetchone())
 

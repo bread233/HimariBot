@@ -31,7 +31,7 @@ class RequestContext:
     session_id: str
     source_message_id: str
     user_id: str
-    request_kind: Literal["Social", "Direct", "Image", "Poke"]
+    request_kind: Literal["Social", "Direct", "Image", "Poke"] | None  # No worker until the live routing decision.
     anchor_message: Any
     direct_anchor: Any = None
     image_thread_id: str | None = None
@@ -50,6 +50,8 @@ class RequestContext:
     last_reasoning_content: str = ""
     active_reply_request_ids: set[str] = field(default_factory=set)
     web_search_queries: set[str] = field(default_factory=set)
+    intent: str = ""
+    image_question: tuple[str, str, str] | None = field(default=None, repr=False)
     direct_search_query: str = ""
     search_draft_pending: bool = False
     pending_image_failure_ids: set[str] = field(default_factory=set)
@@ -92,6 +94,7 @@ class RequestContext:
         self.pending_image_failure_ids.clear()
         self.image_validation_failures.clear()
         self.web_search_queries.clear()
+        self.image_question = None
         self.direct_search_query = ""
         self.search_draft_pending = False
         self.group_mention_user_ids.clear()
@@ -135,7 +138,7 @@ class RequestRegistry:
     def dispatched_directly(self, message_id: str) -> bool:
         return str(message_id) in self._dispatched
 
-    def reserve(self, message, kind: Literal["Direct", "Image"], *, thread_id=None, image_unavailable=False) -> bool:
+    def reserve(self, message, kind: Literal["Direct", "Image"] | None, *, thread_id=None, image_unavailable=False) -> bool:
         self._check_session([message])
         mid = str(message.message_id)
         if self.seen(mid):
