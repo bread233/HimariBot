@@ -26,33 +26,41 @@ async def _resolve_reference_image_bytes(runtime: object, target: object, refere
     if not session_id or str(getattr(target, "session_id", "") or "") != session_id:
         raise ValueError("无法确认生图请求所属会话。")
     source = target if reference_msg_id == str(target.message_id) else runtime.find_source_message_by_id(reference_msg_id)
-    if source is not None and str(getattr(source, "session_id", "") or "") != session_id:
-        raise ValueError("参考图消息不属于当前会话。")
+    if source is not None and (str(getattr(source, "session_id", "") or "") != session_id
+                               or str(getattr(source, "message_id", "")) != reference_msg_id):
+        raise ValueError("参考图消息不属于当前会话或消息 ID 不匹配。")
     request_parts = getattr(getattr(target, "raw_message", None), "components", ()) or ()
     if reference_msg_id != str(getattr(target, "message_id", "") or "") and not any(
         isinstance(part, ReplyComponent) and str(part.target_message_id or "").strip() == reference_msg_id
         for part in request_parts
     ):
         raise ValueError("参考图必须来自当前消息，或当前请求明确引用的消息。")
-    if source is None:
-        data = load_sent_image_reference(session_id, clarification_user_id(target), reference_msg_id)
-        if data is None:
-            raise ValueError("找不到可验证归属的已生成图片，请直接引用机器人发图或重新附图。")
-        return data
+    # OneBot may have fetched a quoted original even when it is no longer in the history.
+    # Never take an arbitrary image from the expanded message or a different conversation.
     source_parts = getattr(getattr(source, "raw_message", None), "components", ()) or ()
     images = [part for part in source_parts if isinstance(part, ImageComponent)]
     if any(isinstance(part, ReplyComponent) for part in source_parts):
         if source is target:
-            images = [part for part in images if getattr(part, "_onebot_direct_attachment", False)]
+            images = [part for part in images if getattr(part, "_onebot_direct_attachment", False)
+                      and not getattr(part, "_onebot_quoted", False)]
         elif not any(
             getattr(entry, "original_message", None) is source and getattr(entry, "source_kind", "") == "generated_image"
             for entry in getattr(runtime, "_chat_history", ())
         ):
             raise ValueError("参考消息含引用展开内容，无法确认图片归属。")
+    if source is not target and (not images or (len(images) == 1 and not images[0].binary_data)):
+        expanded = [part for part in request_parts if isinstance(part, ImageComponent)
+                    and getattr(part, "_onebot_quoted", False)
+                    and getattr(part, "_onebot_reference_id", None) == reference_msg_id]
+        if len(expanded) == 1:
+            images = expanded
     if len(images) != 1:
-        data = load_sent_image_reference(session_id, clarification_user_id(target), reference_msg_id)
-        if data is not None:
-            return data
+        if not images and source is not target:
+            data = load_sent_image_reference(session_id, clarification_user_id(target), reference_msg_id)
+            if data is not None:
+                return data
+        if source is None and not images:
+            raise ValueError("找不到可验证归属的已生成图片，请直接引用机器人发图或重新附图。")
         raise ValueError(
             f"参考消息必须恰好包含一张原始图片；消息 {reference_msg_id} 中可验证的数量为 {len(images)}。"
             "请核对 reference_msg_id：新消息直接附图时使用本轮 msg_id；"
@@ -75,6 +83,29 @@ async def _resolve_reference_image_bytes(runtime: object, target: object, refere
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("参考图不是有效的 PNG/JPEG/WebP 图片。") from exc
     return data
+
+
+def reference_source(runtime, owner, target, thread):
+    """A new attachment takes precedence. Recover only the root of this verified continuation."""
+    plan = getattr(owner, "member_plan", None)
+    if plan and plan.confirmation:
+        return plan.confirmation.root
+    if not thread or getattr(owner, "intent", None) != "continue_image":
+        return target
+    if any(not getattr(p, "_onebot_quoted", False) and (
+            isinstance(p, ImageComponent) or getattr(p, "verified_image", False)
+            or (isinstance(getattr(p, "data", None), dict) and p.data.get("type") == "image"))
+            for p in target.raw_message.components):
+        return target
+    root = runtime.find_source_message_by_id(thread["root"])
+    if (thread["id"] != owner.image_thread_id or thread["session"] != runtime.session_id
+            or thread.get("latest_reply") != str(target.message_id)
+            or thread["owner"] != owner.user_id or not root
+            or str(root.message_id) != thread["root"] or root.session_id != runtime.session_id
+            or clarification_user_id(root) != owner.user_id
+            or getattr(root, "bot_self_id", None) != getattr(target, "bot_self_id", None)):
+        raise ValueError("无法核实原绘图请求，请重新附上原图。")
+    return root
 
 
 def get_tool_spec() -> ToolSpec:
@@ -219,9 +250,12 @@ async def handle_tool(
             invocation.tool_name,
             "之前的绘图请求包含参考图。请用户在新消息里重新附图或明确引用原图，并传入 reference_msg_id；不得忽略参考图直接生图。",
         )
-    # Only a verified, owned member continuation can retain its original reference scope.
-    plan = getattr(owner, "member_plan", None)
-    reference_target = plan.confirmation.root if plan and plan.confirmation else target
+    reference_target = target
+    if image_thread:
+        try:
+            reference_target = reference_source(tool_ctx.runtime, owner, target, image_thread)
+        except ValueError as exc:
+            return validation_failure(str(exc))
     if not reference_msg_id and not reference_url:
         parts = getattr(reference_target.raw_message, "components", ()) or ()
         sources = [reference_target]

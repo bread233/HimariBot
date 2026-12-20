@@ -535,10 +535,26 @@ async def convert_onebot_segments_to_maibot_components(
                                 bot=None,
                                 download_media=download_media,
                             )
+                            # A quote expansion is usable as an original only with a matching OneBot receipt.
+                            same_chat = (
+                                reply_payload.get("message_type") == "group"
+                                and str(reply_payload.get("group_id")) == group_id
+                                if group_id else
+                                reply_payload.get("message_type") == "private" and reply_user_id == user_id
+                            )
+                            verified = (self_id and str(getattr(bot, "self_id", "")) == self_id
+                                        and str(reply_payload.get("message_id")) == target_message_id
+                                        and same_chat and reply_user_id and "reply" not in quoted_types)
+                            image_count = sum(seg["type"] == "image" for seg in original_segments)
                             sender_label = reply_nickname or reply_user_id or "未知用户"
                             append_plain(f"[引用消息开始 sender={sender_label}]")
                             for part in quoted.components:
                                 part._onebot_quoted = True
+                                if verified and image_count == 1 and isinstance(part, ImageComponent):
+                                    # Bot-generated images still require the original owner's sent-image record.
+                                    reply_component.verified_image = True
+                                    if reply_user_id != self_id:
+                                        part._onebot_reference_id = target_message_id
                             components.extend(quoted.components)
                             if quoted.plain_text:
                                 append_plain(quoted.plain_text)
